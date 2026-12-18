@@ -467,7 +467,7 @@ func BuildPrompt(cfg *TriggerConfig, rule *TriggerRule, instructions string, mes
 
 // How the run was started, for instructions that scope a run by it.
 const (
-	calledByNameNote    = "How you were started: CALLED BY NAME (a trigger word is in the new messages).\n"
+	calledByNameNote    = "How you were started: CALLED BY NAME (a trigger word is in the new messages, or they answer one of your messages with WhatsApp's Reply).\n"
 	notCalledByNameNote = "How you were started: NOT CALLED BY NAME (the work filter, or a follow-up to one of your replies, started you).\n"
 )
 
@@ -692,7 +692,7 @@ func (t *Trigger) config() *TriggerConfig {
 
 // OnMessage is called for every message the bridge stored. content is the
 // message's own text, without any quoted message.
-func (t *Trigger) OnMessage(chatJID, messageID, content, mediaType string, sent time.Time, fromMe bool) {
+func (t *Trigger) OnMessage(chatJID, messageID, content, mediaType, quotedID string, sent time.Time, fromMe bool) {
 	t.mu.Lock()
 	cfg := t.config()
 	if cfg == nil || cfg.Role == RoleOff {
@@ -713,16 +713,16 @@ func (t *Trigger) OnMessage(chatJID, messageID, content, mediaType string, sent 
 		t.fetchMedia != nil && cfg.Watches(content, sent, now) {
 		t.seen[key] = now
 		t.mu.Unlock()
-		go t.transcribeAndHandle(cfg, chatJID, messageID, sent, fromMe)
+		go t.transcribeAndHandle(cfg, chatJID, messageID, quotedID, sent, fromMe)
 		return
 	}
 	t.mu.Unlock()
-	t.handleText(chatJID, messageID, content, sent, fromMe, false)
+	t.handleText(chatJID, messageID, content, quotedID, sent, fromMe, false)
 }
 
 // transcribeAndHandle downloads and transcribes a voice note, stores the
 // transcript as the message's text and handles it like a text message.
-func (t *Trigger) transcribeAndHandle(cfg *TriggerConfig, chatJID, messageID string, sent time.Time, fromMe bool) {
+func (t *Trigger) transcribeAndHandle(cfg *TriggerConfig, chatJID, messageID, quotedID string, sent time.Time, fromMe bool) {
 	path, err := t.fetchMedia(chatJID, messageID)
 	if err != nil {
 		t.logf("Trigger: cannot download voice note %s in %s: %v", messageID, chatJID, err)
@@ -746,12 +746,13 @@ func (t *Trigger) transcribeAndHandle(cfg *TriggerConfig, chatJID, messageID str
 	t.logf("Trigger: transcribed voice note %s in %s in %s (%d characters)", messageID, chatJID, time.Since(start).Round(time.Second), len(text))
 	// The transcription may take longer than max_age_seconds: the age was
 	// checked when the voice note arrived.
-	t.handleText(chatJID, messageID, text, sent, fromMe, true)
+	t.handleText(chatJID, messageID, text, quotedID, sent, fromMe, true)
 }
 
-// handleText decides what a text message (or a transcript) starts. With
-// transcribed, the message was already checked for age and marked as seen.
-func (t *Trigger) handleText(chatJID, messageID, content string, sent time.Time, fromMe, transcribed bool) {
+// handleText decides what a text message (or a transcript) starts. quotedID is
+// the message it answers with WhatsApp's Reply, if any. With transcribed, the
+// message was already checked for age and marked as seen.
+func (t *Trigger) handleText(chatJID, messageID, content, quotedID string, sent time.Time, fromMe, transcribed bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -783,9 +784,10 @@ func (t *Trigger) handleText(chatJID, messageID, content string, sent time.Time,
 		}
 	}
 
-	// A keyword answers at once. The run reads the whole recent conversation, so
-	// it also covers a batch waiting for silence.
-	if cfg.Mentions(rule, content, sent, ageNow) {
+	// A keyword, or a Reply to one of our messages, answers at once. The run
+	// reads the whole recent conversation, so it also covers a batch waiting
+	// for silence.
+	if cfg.Mentions(rule, content, sent, ageNow) || t.quotesOurReply(cfg, chatJID, quotedID) {
 		if p, ok := t.pending[chatJID]; ok {
 			p.timer.Stop()
 			delete(t.pending, chatJID)
@@ -795,15 +797,17 @@ func (t *Trigger) handleText(chatJID, messageID, content string, sent time.Time,
 			return
 		}
 		t.keywordQueued[chatJID] = true
-		t.logf("Trigger: message %s in %s mentions a keyword, answering now", messageID, chatJID)
+		t.logf("Trigger: message %s in %s calls us (keyword or Reply), answering now", messageID, chatJID)
 		go t.execute(chatJID, sent, false)
 		return
 	}
 
-	// Without a filter only keywords start a run: follow-ups go through the
-	// batch, so they stop too.
+	// Without a filter, a batch opens only for a follow-up: the contact
+	// writing within followup_seconds of one of our replies.
 	if rule.ClassifierPromptFile == "" {
-		return
+		if _, ok := t.pending[chatJID]; !ok && (fromMe || !t.inFollowup(cfg, chatJID, sent)) {
+			return
+		}
 	}
 	// Any message in the chat, from either side, pushes a waiting batch back,
 	// up to max_debounce_seconds after its first message.
@@ -885,6 +889,10 @@ func (t *Trigger) execute(chatJID string, since time.Time, classify bool) {
 		t.logf("Trigger: %s is answering a reply of ours, skipping the classifier", chatJID)
 		classify = false
 	}
+	if classify && rule.ClassifierPromptFile == "" {
+		t.logf("Trigger: no keyword, no follow-up and no filter in %s, nothing to do", chatJID)
+		return
+	}
 	if classify {
 		needed, err := t.classify(cfg, rule, since)
 		if err != nil {
@@ -952,6 +960,17 @@ func (t *Trigger) execute(chatJID string, since time.Time, classify bool) {
 	} else {
 		t.reactTo(chatJID, ref, cfg.FailedReaction)
 	}
+}
+
+// quotesOurReply reports whether quotedID is one of our replies in chatJID.
+func (t *Trigger) quotesOurReply(cfg *TriggerConfig, chatJID, quotedID string) bool {
+	if quotedID == "" || t.store == nil {
+		return false
+	}
+	var content string
+	var fromMe bool
+	err := t.store.db.QueryRow("SELECT content, is_from_me FROM messages WHERE id = ? AND chat_jid = ?", quotedID, chatJID).Scan(&content, &fromMe)
+	return err == nil && fromMe && cfg.IsReply(content)
 }
 
 // reactTo sets the reaction on the message that started a run; an empty emoji
@@ -1209,11 +1228,11 @@ func (t *Trigger) DryRun(chatJID, extra string) error {
 	}
 	recent = append(recent, Message{Time: now, Content: extra})
 
-	if !mentions && rule.ClassifierPromptFile == "" {
-		fmt.Println("No keyword and no classifier_prompt_file: would not reply (follow-ups need the filter too).")
+	followup := repliedWithin(cfg, recent, now, time.Duration(cfg.FollowupSeconds)*time.Second)
+	if !mentions && !followup && rule.ClassifierPromptFile == "" {
+		fmt.Println("No keyword, no follow-up and no classifier_prompt_file: would not reply.")
 		return nil
 	}
-	followup := repliedWithin(cfg, recent, now, time.Duration(cfg.FollowupSeconds)*time.Second)
 	if !mentions && followup {
 		fmt.Println("Answers a reply of ours: skipping the classifier.")
 	}

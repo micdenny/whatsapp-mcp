@@ -207,6 +207,7 @@ The bridge can start a headless Claude Code run when a watched chat needs an ans
 }
 ```
 
+- **Replies to the trigger answer at once too.** A message that answers one of the trigger's own messages with WhatsApp's Reply counts as naming a keyword.
 - **Keywords answer at once.** A message naming a keyword (whole word, any case) starts a run straight away. Keywords count only in the message's own text: a quoted message never reaches the trigger. Keywords arriving while a run is going queue one more run.
 - **Other messages go through a filter.** With `classifier_prompt_file`, any other message from the contact opens a batch. Every message in the chat, from either side, pushes it back until the chat has been silent for `debounce_seconds` (10), at most `max_debounce_seconds` (60) after the first. Then a small model (`claude -p --model haiku`, no tools: `classifier_args` overrides it) reads the recent conversation with the prompt file and ends with `VERDICT: YES` or `VERDICT: NO`. Only a YES starts the full run, which can still decide not to answer. Without `classifier_prompt_file` only keywords start a run.
 - Messages starting with `reply_prefix` (the trigger's own replies) and messages older than `max_age_seconds` (120; the backlog delivered after a reconnect) never start anything. The owner's own messages never open a batch.
@@ -221,7 +222,7 @@ The bridge can start a headless Claude Code run when a watched chat needs an ans
   ```
 
   with `"transcribe_url": "http://127.0.0.1:8765/v1/audio/transcriptions"`, `"transcribe_model": "deepdml/faster-whisper-large-v3-turbo-ct2"`, `"transcribe_language": "it"`.
-- **Follow-ups.** For `followup_seconds` (600) after one of our replies, the contact's messages skip the classifier and go straight to the run: a "yes" to a question it asked carries no keyword. Follow-ups go through the batch, so a rule without `classifier_prompt_file` answers only messages that name a keyword.
+- **Follow-ups.** For `followup_seconds` (600) after one of our replies, the contact's messages skip the classifier and go straight to the run: a "yes" to a question it asked carries no keyword. Follow-ups work without `classifier_prompt_file` too: then only keywords, Replies and follow-ups start a run.
 - **Called by name or not.** The prompt tells the run how it started: `CALLED BY NAME` when a keyword is in the new messages, `NOT CALLED BY NAME` when the filter or a follow-up started it. The rule's instructions can give the two a different scope (for example: anything when called by name, only work topics otherwise).
 - **Feedback in the chat.** When a run takes a message on, the bridge reacts to it with `ack_reaction` (👀); at the end the reaction becomes `done_reaction` (✅), or `failed_reaction` (❌) when the run or the task fails, and it is taken back when the run decides the message is not for it. A task keeps 👀 until it is done. With `working_text`, a run still going after `working_after_seconds` (30) sends that text, and so does a task whose run gave no text of its own.
 - Try a rule without sending anything: `whatsapp-bridge.exe --trigger-dry-run "<message>" [chat JID]` runs the filter (for a message without keywords) and Claude on the stored conversation plus that message, and prints the verdict, the reply, the files it would attach and the task it would start (a dry run never runs a task).

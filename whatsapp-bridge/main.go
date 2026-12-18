@@ -273,6 +273,27 @@ func populatedFields(msg *waProto.Message) string {
 	return strings.Join(names, ", ")
 }
 
+// quotedMessageID returns the ID of the message this one answers with
+// WhatsApp's Reply, or "" when it answers none.
+func quotedMessageID(msg *waProto.Message) string {
+	msg = unwrapMessage(msg)
+	if msg == nil {
+		return ""
+	}
+	for _, ci := range []*waProto.ContextInfo{
+		msg.GetExtendedTextMessage().GetContextInfo(),
+		msg.GetImageMessage().GetContextInfo(),
+		msg.GetVideoMessage().GetContextInfo(),
+		msg.GetDocumentMessage().GetContextInfo(),
+		msg.GetAudioMessage().GetContextInfo(),
+	} {
+		if id := ci.GetStanzaID(); id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
 // Extract text content from a message
 func extractTextContent(msg *waProto.Message) string {
 	if msg == nil {
@@ -643,7 +664,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, trigger
 		}
 
 		if trigger != nil {
-			trigger.OnMessage(chatJID, messageID, content, mediaType, msg.Info.Timestamp, msg.Info.IsFromMe)
+			trigger.OnMessage(chatJID, messageID, content, mediaType, quotedMessageID(msg.Message), msg.Info.Timestamp, msg.Info.IsFromMe)
 		}
 	}
 }

@@ -356,7 +356,7 @@ func (f *fakeTrigger) stored(t *testing.T, id, content string, at time.Time, fro
 func (f *fakeTrigger) message(t *testing.T, id, content string, at time.Time, fromMe bool) {
 	t.Helper()
 	f.stored(t, id, content, at, fromMe)
-	f.OnMessage(testChat, id, content, "", at, fromMe)
+	f.OnMessage(testChat, id, content, "", "", at, fromMe)
 }
 
 func (f *fakeTrigger) prompt() string {
@@ -392,7 +392,7 @@ func TestKeywordsDuringARunQueueOneMoreRun(t *testing.T) {
 	<-f.runsStarted // the first run is going
 	f.message(t, "b", "Claudio e per la 104?", now, false)
 	f.message(t, "c", "Claudio rispondi", now, false)
-	f.OnMessage("other@lid", "z", "Claudio", "", now, false)
+	f.OnMessage("other@lid", "z", "Claudio", "", "", now, false)
 	f.runGate <- struct{}{}
 	<-f.runsStarted
 	f.runGate <- struct{}{}
@@ -671,7 +671,7 @@ func TestAVoiceNoteIsTranscribedAndItsKeywordAnswersAtOnce(t *testing.T) {
 	now := time.Now()
 	f.store.StoreChat(testChat, "Lisa", now)
 	f.store.StoreMessage("v", testChat, "x", "", now, false, "audio", "", "", "", nil, nil, nil, 0)
-	f.OnMessage(testChat, "v", "", "audio", now, false)
+	f.OnMessage(testChat, "v", "", "audio", "", now, false)
 
 	time.Sleep(400 * time.Millisecond)
 	runs, classifies, sent := f.counts()
@@ -791,5 +791,49 @@ func TestAQuickRunSendsNoWorkingNotice(t *testing.T) {
 	time.Sleep(1300 * time.Millisecond)
 	if _, _, sent := f.counts(); len(sent) != 1 {
 		t.Fatalf("sent = %v, want only the reply", sent)
+	}
+}
+
+func TestAReplyToOurMessageAnswersAtOnce(t *testing.T) {
+	f := newTestTrigger(t, RolePrimary, "Perfetto.", "NO", false)
+	now := time.Now()
+	f.stored(t, "ours", "🤖 Claude: Ti preparo la bozza?", now.Add(-time.Hour), true)
+	f.stored(t, "michael", "ci vediamo dopo", now.Add(-time.Hour), true)
+	f.stored(t, "q", "sì grazie", now, false)
+	f.OnMessage(testChat, "q", "sì grazie", "", "ours", now, false)
+
+	select {
+	case <-f.runsStarted:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("a Reply to one of our messages must start the run at once")
+	}
+	time.Sleep(100 * time.Millisecond)
+	if prompt := f.prompt(); !strings.Contains(prompt, calledByNameNote) {
+		t.Errorf("a Reply to us is not treated as being called:\n%s", prompt)
+	}
+	if got := strings.Join(f.reacted(), " "); got != "q:👀 q:✅" {
+		t.Errorf("reactions = %q, want the usual feedback on the Reply", got)
+	}
+
+	f.stored(t, "r", "e domani?", now, false)
+	f.OnMessage(testChat, "r", "e domani?", "", "michael", now, false)
+	time.Sleep(1300 * time.Millisecond)
+	if runs, _, _ := f.counts(); runs != 1 {
+		t.Fatalf("runs = %d; a Reply to Michael's own message must not start a run", runs)
+	}
+}
+
+func TestWithoutAFilterAFollowUpStillGetsAnAnswer(t *testing.T) {
+	f := newTestTrigger(t, RolePrimary, "Bene!", "NO", false)
+	now := time.Now()
+	f.stored(t, "ours", "🤖 Claude: Ora ti resta solo da mandarla", now.Add(-time.Minute), true)
+	f.message(t, "a", "Già mandata", now, false)
+	time.Sleep(1500 * time.Millisecond)
+	runs, classifies, sent := f.counts()
+	if runs != 1 || classifies != 0 || len(sent) != 1 {
+		t.Fatalf("runs = %d, classifies = %d, sent = %v; want one run without the filter", runs, classifies, sent)
+	}
+	if prompt := f.prompt(); !strings.Contains(prompt, notCalledByNameNote) {
+		t.Errorf("a follow-up is told it was called by name:\n%s", prompt)
 	}
 }
