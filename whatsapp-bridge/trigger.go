@@ -800,6 +800,8 @@ func (t *Trigger) handleText(chatJID, messageID, content string, sent time.Time,
 		return
 	}
 
+	// Without a filter only keywords start a run: follow-ups go through the
+	// batch, so they stop too.
 	if rule.ClassifierPromptFile == "" {
 		return
 	}
@@ -1207,6 +1209,10 @@ func (t *Trigger) DryRun(chatJID, extra string) error {
 	}
 	recent = append(recent, Message{Time: now, Content: extra})
 
+	if !mentions && rule.ClassifierPromptFile == "" {
+		fmt.Println("No keyword and no classifier_prompt_file: would not reply (follow-ups need the filter too).")
+		return nil
+	}
 	followup := repliedWithin(cfg, recent, now, time.Duration(cfg.FollowupSeconds)*time.Second)
 	if !mentions && followup {
 		fmt.Println("Answers a reply of ours: skipping the classifier.")
