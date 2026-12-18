@@ -515,7 +515,7 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 }
 
 // Handle regular incoming messages with media support
-func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, logger waLog.Logger) {
+func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, trigger *Trigger, msg *events.Message, logger waLog.Logger) {
 	// Save message to database
 	chatJID := msg.Info.Chat.String()
 	sender := msg.Info.Sender.User
@@ -576,6 +576,10 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 			fmt.Printf("[%s] %s %s: [%s: %s] %s\n", timestamp, direction, sender, mediaType, filename, content)
 		} else if content != "" {
 			fmt.Printf("[%s] %s %s: %s\n", timestamp, direction, sender, content)
+		}
+
+		if trigger != nil {
+			trigger.OnMessage(chatJID, messageID, content, msg.Info.Timestamp)
 		}
 	}
 }
@@ -1095,12 +1099,36 @@ func main() {
 	}
 	defer messageStore.Close()
 
+	// The trigger reads store/triggers.json; without that file it does nothing.
+	// The send function is bound once the client exists.
+	trigger := NewTrigger(triggerConfigPath, messageStore, func(chatJID, text string) error {
+		if ok, result := sendWhatsAppMessage(client, chatJID, text, ""); !ok {
+			return errors.New(result)
+		}
+		return nil
+	}, logger.Infof)
+
+	// whatsapp-bridge.exe --trigger-dry-run "<message>" [chat JID] runs Claude
+	// on the stored conversation plus that message and prints the reply,
+	// without connecting to WhatsApp or sending anything.
+	if len(os.Args) > 2 && os.Args[1] == "--trigger-dry-run" {
+		chatJID := ""
+		if len(os.Args) > 3 {
+			chatJID = os.Args[3]
+		}
+		if err := trigger.DryRun(chatJID, os.Args[2]); err != nil {
+			logger.Errorf("Trigger dry run failed: %v", err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	// Setup event handling for messages and history sync
 	client.AddEventHandler(func(evt interface{}) {
 		switch v := evt.(type) {
 		case *events.Message:
 			// Process regular messages
-			handleMessage(client, messageStore, v, logger)
+			handleMessage(client, messageStore, trigger, v, logger)
 
 		case *events.HistorySync:
 			// Process history sync events
