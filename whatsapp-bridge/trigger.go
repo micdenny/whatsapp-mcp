@@ -1,18 +1,30 @@
 package main
 
-// Trigger: start a headless Claude Code run when a watched chat mentions one of
-// a set of keywords, and send its answer back to that chat.
+// Trigger: start a headless Claude Code run when a watched chat needs an answer,
+// and send that answer back to the chat.
 //
 // The bridge already receives every message in push, so the trigger costs no
 // polling. It is configured by store/triggers.json; without that file it does
 // nothing. The file is re-read whenever it changes, so keywords and roles can be
 // edited without restarting the bridge.
 //
+// Two ways start a run:
+//   - A message naming one of the rule's keywords starts it at once.
+//   - Any other message from the contact opens a batch. Once the chat has been
+//     silent for debounce_seconds, a small model (the classifier) reads the
+//     batch with its context and says whether an open question is still waiting
+//     for an answer; only then does the full run start. This needs the rule's
+//     classifier_prompt_file; without it only keywords start a run.
+//
+// Keywords are matched on the message's own text: the text of a quoted message
+// never reaches the trigger (see extractTextContent).
+//
 // Several devices linked to the same WhatsApp number all receive every message.
 // To answer once, one bridge runs as "primary" and answers at once, and any
 // other runs as "fallback": it waits, and answers only if no reply carrying the
 // reply prefix has reached the chat since the triggering message (the primary's
-// reply arrives on every linked device as a message from me).
+// reply arrives on every linked device as a message from me, and each bridge
+// stores the replies it sends itself).
 
 import (
 	"bytes"
@@ -35,6 +47,13 @@ const triggerConfigPath = "store/triggers.json"
 // NoReplyMarker is what the Claude run prints when the message was not meant for it.
 const NoReplyMarker = "NO_REPLY"
 
+// ClassifierYes is the classifier's verdict when the batch needs an answer. It
+// may reason first: the verdict is its last line, as "VERDICT: YES" or "YES".
+const ClassifierYes = "YES"
+
+// ClassifierVerdictLabel may precede the verdict on the classifier's last line.
+const ClassifierVerdictLabel = "VERDICT:"
+
 const (
 	RolePrimary  = "primary"
 	RoleFallback = "fallback"
@@ -43,11 +62,12 @@ const (
 
 // TriggerRule watches one chat.
 type TriggerRule struct {
-	ChatJID     string   `json:"chat_jid"`
-	ContactName string   `json:"contact_name"`
-	Keywords    []string `json:"keywords"`
-	Workdir     string   `json:"workdir"`
-	PromptFile  string   `json:"prompt_file"`
+	ChatJID              string   `json:"chat_jid"`
+	ContactName          string   `json:"contact_name"`
+	Keywords             []string `json:"keywords"`
+	Workdir              string   `json:"workdir"`
+	PromptFile           string   `json:"prompt_file"`
+	ClassifierPromptFile string   `json:"classifier_prompt_file"`
 
 	keywordRe *regexp.Regexp
 }
@@ -65,6 +85,7 @@ type TriggerConfig struct {
 	ContextMessages      int           `json:"context_messages"`
 	ClaudePath           string        `json:"claude_path"`
 	ClaudeArgs           []string      `json:"claude_args"`
+	ClassifierArgs       []string      `json:"classifier_args"`
 	Rules                []TriggerRule `json:"rules"`
 }
 
@@ -76,6 +97,17 @@ var DefaultClaudeArgs = []string{
 	"--output-format", "text",
 	"--tools", "Read,Grep,Glob,WebSearch",
 	"--allowedTools", "Read,Grep,Glob,WebSearch",
+	"--strict-mcp-config",
+	"--no-session-persistence",
+}
+
+// DefaultClassifierArgs runs a small model with no tools at all: it only reads
+// the conversation in its prompt and gives its verdict.
+var DefaultClassifierArgs = []string{
+	"-p",
+	"--model", "haiku",
+	"--output-format", "text",
+	"--tools", "",
 	"--strict-mcp-config",
 	"--no-session-persistence",
 }
@@ -116,6 +148,9 @@ func ParseTriggerConfig(data []byte) (*TriggerConfig, error) {
 	}
 	if len(cfg.ClaudeArgs) == 0 {
 		cfg.ClaudeArgs = DefaultClaudeArgs
+	}
+	if len(cfg.ClassifierArgs) == 0 {
+		cfg.ClassifierArgs = DefaultClassifierArgs
 	}
 	for i := range cfg.Rules {
 		r := &cfg.Rules[i]
@@ -162,17 +197,17 @@ func (cfg *TriggerConfig) IsReply(content string) bool {
 	return strings.HasPrefix(strings.TrimSpace(content), strings.TrimSpace(cfg.ReplyPrefix))
 }
 
-// Mentions reports whether a message should start a run: it names a keyword,
-// is not one of our own replies, and is recent (WhatsApp delivers the messages
-// missed while offline as new events after a reconnect).
+// Watches reports whether a message may start or feed a run: it is not one of
+// our own replies and it is recent (WhatsApp delivers the messages missed while
+// offline as new events after a reconnect).
+func (cfg *TriggerConfig) Watches(content string, sent, now time.Time) bool {
+	return !cfg.IsReply(content) && now.Sub(sent) <= time.Duration(cfg.MaxAgeSeconds)*time.Second
+}
+
+// Mentions reports whether a message should start a run at once: it is watched
+// and names a keyword.
 func (cfg *TriggerConfig) Mentions(rule *TriggerRule, content string, sent, now time.Time) bool {
-	if cfg.IsReply(content) {
-		return false
-	}
-	if now.Sub(sent) > time.Duration(cfg.MaxAgeSeconds)*time.Second {
-		return false
-	}
-	return rule.keywordRe.MatchString(content)
+	return cfg.Watches(content, sent, now) && rule.keywordRe.MatchString(content)
 }
 
 // ParseReply turns the output of a run into the text to send, or "" when the
@@ -183,6 +218,17 @@ func ParseReply(output string) string {
 		return ""
 	}
 	return text
+}
+
+// ParseVerdict reports whether the classifier said the batch needs an answer.
+// It reads the last non-empty line, ignoring markdown around it ("**YES**",
+// "`VERDICT: YES`") and the VERDICT: label; anything but a clear YES is a no.
+func ParseVerdict(output string) bool {
+	lines := strings.Split(strings.TrimSpace(output), "\n")
+	last := strings.ToUpper(strings.Trim(lines[len(lines)-1], "`*_\"' \t\r"))
+	last = strings.TrimSpace(strings.TrimPrefix(last, ClassifierVerdictLabel))
+	last = strings.TrimLeft(last, "`*_\"' ")
+	return strings.HasPrefix(last, ClassifierYes)
 }
 
 // TranscriptLine renders one stored message for the prompt.
@@ -206,6 +252,19 @@ func TranscriptLine(cfg *TriggerConfig, rule *TriggerRule, m Message) string {
 	return fmt.Sprintf("[%s] %s: %s", m.Time.Local().Format("02/01 15:04"), who, text)
 }
 
+// writeTranscript writes the conversation, marking the messages at or after since.
+func writeTranscript(b *strings.Builder, cfg *TriggerConfig, rule *TriggerRule, messages []Message, since time.Time) {
+	for _, m := range messages {
+		marker := "   "
+		if !m.Time.Before(since) {
+			marker = ">> "
+		}
+		b.WriteString(marker)
+		b.WriteString(TranscriptLine(cfg, rule, m))
+		b.WriteString("\n")
+	}
+}
+
 // BuildPrompt joins the instructions with the recent conversation. messages are
 // in chronological order; the ones at or after since are the new ones.
 func BuildPrompt(cfg *TriggerConfig, rule *TriggerRule, instructions string, messages []Message, since time.Time) string {
@@ -216,22 +275,27 @@ func BuildPrompt(cfg *TriggerConfig, rule *TriggerRule, instructions string, mes
 		cfg.OwnerName, rule.ContactName, strings.Join(rule.Keywords, ", "))
 	fmt.Fprintf(&b, "Messages marked with >> arrived since the one that triggered you (%s).\n\n",
 		since.Local().Format("02/01 15:04:05"))
-	for _, m := range messages {
-		marker := "   "
-		if !m.Time.Before(since) {
-			marker = ">> "
-		}
-		b.WriteString(marker)
-		b.WriteString(TranscriptLine(cfg, rule, m))
-		b.WriteString("\n")
-	}
+	writeTranscript(&b, cfg, rule, messages, since)
 	fmt.Fprintf(&b, "\nReply with the WhatsApp message to send to %s, or exactly %s.\n", rule.ContactName, NoReplyMarker)
 	return b.String()
 }
 
-// RunClaude runs Claude Code in the rule's working folder with the prompt on stdin.
-func RunClaude(ctx context.Context, cfg *TriggerConfig, rule *TriggerRule, prompt string) (string, error) {
-	cmd := exec.CommandContext(ctx, cfg.ClaudePath, cfg.ClaudeArgs...)
+// BuildClassifierPrompt asks the classifier whether the new messages need an answer.
+func BuildClassifierPrompt(cfg *TriggerConfig, rule *TriggerRule, instructions string, messages []Message, since time.Time) string {
+	var b strings.Builder
+	b.WriteString(strings.TrimSpace(instructions))
+	b.WriteString("\n\n---\n\n")
+	fmt.Fprintf(&b, "WhatsApp chat between %s and %s. Lines from \"Claude (you)\" are the assistant's earlier replies.\n",
+		cfg.OwnerName, rule.ContactName)
+	b.WriteString("Messages marked with >> are the new ones.\n\n")
+	writeTranscript(&b, cfg, rule, messages, since)
+	fmt.Fprintf(&b, "\nEnd with a last line that reads exactly %s %s or %s NO.\n", ClassifierVerdictLabel, ClassifierYes, ClassifierVerdictLabel)
+	return b.String()
+}
+
+// runCLI runs Claude Code in the rule's working folder with the prompt on stdin.
+func runCLI(ctx context.Context, cfg *TriggerConfig, rule *TriggerRule, args []string, prompt string) (string, error) {
+	cmd := exec.CommandContext(ctx, cfg.ClaudePath, args...)
 	cmd.Dir = rule.Workdir
 	cmd.Stdin = strings.NewReader(prompt)
 	var stdout, stderr bytes.Buffer
@@ -243,43 +307,60 @@ func RunClaude(ctx context.Context, cfg *TriggerConfig, rule *TriggerRule, promp
 	return stdout.String(), nil
 }
 
-type pendingRun struct {
+// RunClaude runs the full answer.
+func RunClaude(ctx context.Context, cfg *TriggerConfig, rule *TriggerRule, prompt string) (string, error) {
+	return runCLI(ctx, cfg, rule, cfg.ClaudeArgs, prompt)
+}
+
+// RunClassifier runs the small model that decides whether a batch needs an answer.
+func RunClassifier(ctx context.Context, cfg *TriggerConfig, rule *TriggerRule, prompt string) (string, error) {
+	return runCLI(ctx, cfg, rule, cfg.ClassifierArgs, prompt)
+}
+
+type runnerFunc func(ctx context.Context, cfg *TriggerConfig, rule *TriggerRule, prompt string) (string, error)
+
+// pendingBatch is a batch of messages without keywords waiting for silence.
+type pendingBatch struct {
 	timer *time.Timer
-	first time.Time // when the first triggering message arrived here
-	since time.Time // timestamp of the first triggering message
+	first time.Time // when the first message of the batch arrived here
+	since time.Time // timestamp of the first message of the batch
 }
 
 // Trigger watches incoming messages and runs Claude when a rule matches.
 type Trigger struct {
-	path   string
-	store  *MessageStore
-	send   func(chatJID, text string) error
-	runner func(ctx context.Context, cfg *TriggerConfig, rule *TriggerRule, prompt string) (string, error)
-	logf   func(format string, args ...interface{})
-	now    func() time.Time
-	sleep  func(time.Duration)
+	path       string
+	store      *MessageStore
+	send       func(chatJID, text string) error
+	runner     runnerFunc
+	classifier runnerFunc
+	logf       func(format string, args ...interface{})
+	now        func() time.Time
+	sleep      func(time.Duration)
 
-	mu      sync.Mutex
-	cfg     *TriggerConfig
-	modTime time.Time
-	seen    map[string]time.Time
-	pending map[string]*pendingRun
-	running map[string]*sync.Mutex
+	mu            sync.Mutex
+	cfg           *TriggerConfig
+	modTime       time.Time
+	seen          map[string]time.Time
+	pending       map[string]*pendingBatch
+	keywordQueued map[string]bool
+	running       map[string]*sync.Mutex
 }
 
 // NewTrigger creates a trigger reading its configuration from path.
 func NewTrigger(path string, store *MessageStore, send func(chatJID, text string) error, logf func(string, ...interface{})) *Trigger {
 	return &Trigger{
-		path:    path,
-		store:   store,
-		send:    send,
-		runner:  RunClaude,
-		logf:    logf,
-		now:     time.Now,
-		sleep:   time.Sleep,
-		seen:    map[string]time.Time{},
-		pending: map[string]*pendingRun{},
-		running: map[string]*sync.Mutex{},
+		path:          path,
+		store:         store,
+		send:          send,
+		runner:        RunClaude,
+		classifier:    RunClassifier,
+		logf:          logf,
+		now:           time.Now,
+		sleep:         time.Sleep,
+		seen:          map[string]time.Time{},
+		pending:       map[string]*pendingBatch{},
+		keywordQueued: map[string]bool{},
+		running:       map[string]*sync.Mutex{},
 	}
 }
 
@@ -311,8 +392,9 @@ func (t *Trigger) config() *TriggerConfig {
 	return t.cfg
 }
 
-// OnMessage is called for every message the bridge stored.
-func (t *Trigger) OnMessage(chatJID, messageID, content string, sent time.Time) {
+// OnMessage is called for every message the bridge stored. content is the
+// message's own text, without any quoted message.
+func (t *Trigger) OnMessage(chatJID, messageID, content string, sent time.Time, fromMe bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -325,18 +407,8 @@ func (t *Trigger) OnMessage(chatJID, messageID, content string, sent time.Time) 
 		return
 	}
 	now := t.now()
-
-	// Wait for a burst of messages to end before answering: any message in the
-	// chat pushes a pending run back, up to max_debounce_seconds.
-	if p, ok := t.pending[chatJID]; ok {
-		if now.Sub(p.first) < time.Duration(cfg.MaxDebounceSeconds)*time.Second {
-			p.timer.Reset(time.Duration(cfg.DebounceSeconds) * time.Second)
-		}
-		return
-	}
-
 	key := chatJID + "/" + messageID
-	if _, done := t.seen[key]; done || !cfg.Mentions(rule, content, sent, now) {
+	if _, done := t.seen[key]; done || !cfg.Watches(content, sent, now) {
 		return
 	}
 	t.seen[key] = now
@@ -346,13 +418,47 @@ func (t *Trigger) OnMessage(chatJID, messageID, content string, sent time.Time) 
 		}
 	}
 
-	t.logf("Trigger: message %s in %s mentions a keyword, answering in %ds", messageID, chatJID, cfg.DebounceSeconds)
-	p := &pendingRun{first: now, since: sent}
+	// A keyword answers at once. The run reads the whole recent conversation, so
+	// it also covers a batch waiting for silence.
+	if cfg.Mentions(rule, content, sent, now) {
+		if p, ok := t.pending[chatJID]; ok {
+			p.timer.Stop()
+			delete(t.pending, chatJID)
+		}
+		if t.keywordQueued[chatJID] {
+			return
+		}
+		t.keywordQueued[chatJID] = true
+		t.logf("Trigger: message %s in %s mentions a keyword, answering now", messageID, chatJID)
+		go t.execute(chatJID, sent, false)
+		return
+	}
+
+	if rule.ClassifierPromptFile == "" {
+		return
+	}
+	// Any message in the chat, from either side, pushes a waiting batch back,
+	// up to max_debounce_seconds after its first message.
+	if p, ok := t.pending[chatJID]; ok {
+		if now.Sub(p.first) < time.Duration(cfg.MaxDebounceSeconds)*time.Second {
+			p.timer.Reset(time.Duration(cfg.DebounceSeconds) * time.Second)
+		}
+		return
+	}
+	// Only the contact opens a batch: the owner does not ask himself questions.
+	if fromMe {
+		return
+	}
+	p := &pendingBatch{first: now, since: sent}
 	p.timer = time.AfterFunc(time.Duration(cfg.DebounceSeconds)*time.Second, func() {
 		t.mu.Lock()
+		if t.pending[chatJID] != p {
+			t.mu.Unlock()
+			return
+		}
 		delete(t.pending, chatJID)
 		t.mu.Unlock()
-		t.execute(chatJID, p.since)
+		t.execute(chatJID, p.since, true)
 	})
 	t.pending[chatJID] = p
 }
@@ -369,12 +475,18 @@ func (t *Trigger) chatLock(chatJID string) *sync.Mutex {
 	return l
 }
 
-func (t *Trigger) execute(chatJID string, since time.Time) {
+// execute answers in a chat. With classify, the classifier first decides
+// whether the messages since since need an answer at all.
+func (t *Trigger) execute(chatJID string, since time.Time, classify bool) {
 	lock := t.chatLock(chatJID)
 	lock.Lock()
 	defer lock.Unlock()
 
 	t.mu.Lock()
+	if !classify {
+		// From here on a new keyword needs a run of its own.
+		t.keywordQueued[chatJID] = false
+	}
 	cfg := t.config()
 	t.mu.Unlock()
 	if cfg == nil || cfg.Role == RoleOff {
@@ -392,6 +504,19 @@ func (t *Trigger) execute(chatJID string, since time.Time) {
 			t.logf("Trigger: the primary answered in %s, nothing to do", chatJID)
 			return
 		}
+	}
+
+	if classify {
+		needed, err := t.classify(cfg, rule, since)
+		if err != nil {
+			t.logf("Trigger: classifier run for %s failed: %v", chatJID, err)
+			return
+		}
+		if !needed {
+			t.logf("Trigger: the classifier found nothing to answer in %s", chatJID)
+			return
+		}
+		t.logf("Trigger: the classifier found an open question in %s, answering", chatJID)
 	}
 
 	reply, err := t.ask(cfg, rule, since)
@@ -415,22 +540,60 @@ func (t *Trigger) execute(chatJID string, since time.Time) {
 	t.logf("Trigger: replied in %s (%d characters)", chatJID, len(reply))
 }
 
-// ask builds the prompt from the stored conversation and runs Claude.
-func (t *Trigger) ask(cfg *TriggerConfig, rule *TriggerRule, since time.Time) (string, error) {
-	instructions, err := os.ReadFile(rule.PromptFile)
+// recentMessages returns the last n messages of the chat, oldest first.
+func (t *Trigger) recentMessages(chatJID string, n int) ([]Message, error) {
+	recent, err := t.store.GetMessages(chatJID, n)
 	if err != nil {
-		return "", fmt.Errorf("reading prompt file: %w", err)
-	}
-	recent, err := t.store.GetMessages(rule.ChatJID, cfg.ContextMessages)
-	if err != nil {
-		return "", fmt.Errorf("reading the conversation: %w", err)
+		return nil, fmt.Errorf("reading the conversation: %w", err)
 	}
 	// GetMessages returns the newest first.
 	for i, j := 0, len(recent)-1; i < j; i, j = i+1, j-1 {
 		recent[i], recent[j] = recent[j], recent[i]
 	}
-	prompt := BuildPrompt(cfg, rule, string(instructions), recent, since)
+	return recent, nil
+}
 
+// classify asks the classifier whether the messages since since need an answer.
+func (t *Trigger) classify(cfg *TriggerConfig, rule *TriggerRule, since time.Time) (bool, error) {
+	recent, err := t.recentMessages(rule.ChatJID, cfg.ContextMessages)
+	if err != nil {
+		return false, err
+	}
+	needed, _, err := t.classifyMessages(cfg, rule, recent, since)
+	return needed, err
+}
+
+// classifyMessages returns the verdict and the classifier's raw output.
+func (t *Trigger) classifyMessages(cfg *TriggerConfig, rule *TriggerRule, messages []Message, since time.Time) (bool, string, error) {
+	instructions, err := os.ReadFile(rule.ClassifierPromptFile)
+	if err != nil {
+		return false, "", fmt.Errorf("reading classifier prompt file: %w", err)
+	}
+	prompt := BuildClassifierPrompt(cfg, rule, string(instructions), messages, since)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(cfg.TimeoutSeconds)*time.Second)
+	defer cancel()
+	out, err := t.classifier(ctx, cfg, rule, prompt)
+	if err != nil {
+		return false, "", err
+	}
+	return ParseVerdict(out), strings.TrimSpace(out), nil
+}
+
+// ask builds the prompt from the stored conversation and runs Claude.
+func (t *Trigger) ask(cfg *TriggerConfig, rule *TriggerRule, since time.Time) (string, error) {
+	recent, err := t.recentMessages(rule.ChatJID, cfg.ContextMessages)
+	if err != nil {
+		return "", err
+	}
+	return t.askMessages(cfg, rule, recent, since)
+}
+
+func (t *Trigger) askMessages(cfg *TriggerConfig, rule *TriggerRule, messages []Message, since time.Time) (string, error) {
+	instructions, err := os.ReadFile(rule.PromptFile)
+	if err != nil {
+		return "", fmt.Errorf("reading prompt file: %w", err)
+	}
+	prompt := BuildPrompt(cfg, rule, string(instructions), messages, since)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(cfg.TimeoutSeconds)*time.Second)
 	defer cancel()
 	out, err := t.runner(ctx, cfg, rule, prompt)
@@ -456,7 +619,8 @@ func (t *Trigger) answeredSince(cfg *TriggerConfig, chatJID string, since time.T
 }
 
 // DryRun runs the configured rule for chatJID as if extra had just arrived from
-// the contact, and prints the reply instead of sending it.
+// the contact, and prints the reply instead of sending it. A message without a
+// keyword goes through the classifier first, as it would live.
 func (t *Trigger) DryRun(chatJID, extra string) error {
 	cfg := t.config()
 	if cfg == nil {
@@ -470,30 +634,37 @@ func (t *Trigger) DryRun(chatJID, extra string) error {
 		return fmt.Errorf("no rule for chat %q", chatJID)
 	}
 	now := t.now()
-	fmt.Printf("Mentions a keyword: %v\n", cfg.Mentions(rule, extra, now, now))
+	mentions := cfg.Mentions(rule, extra, now, now)
+	fmt.Printf("Mentions a keyword: %v\n", mentions)
 
-	instructions, err := os.ReadFile(rule.PromptFile)
-	if err != nil {
-		return fmt.Errorf("reading prompt file: %w", err)
-	}
-	recent, err := t.store.GetMessages(rule.ChatJID, cfg.ContextMessages-1)
+	recent, err := t.recentMessages(rule.ChatJID, cfg.ContextMessages-1)
 	if err != nil {
 		return err
-	}
-	for i, j := 0, len(recent)-1; i < j; i, j = i+1, j-1 {
-		recent[i], recent[j] = recent[j], recent[i]
 	}
 	recent = append(recent, Message{Time: now, Content: extra})
-	prompt := BuildPrompt(cfg, rule, string(instructions), recent, now)
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(cfg.TimeoutSeconds)*time.Second)
-	defer cancel()
+	if !mentions {
+		if rule.ClassifierPromptFile == "" {
+			fmt.Println("No keyword and no classifier_prompt_file: would not reply.")
+			return nil
+		}
+		start := time.Now()
+		needed, raw, err := t.classifyMessages(cfg, rule, recent, now)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Classifier answered in %s: %q, needs an answer = %v\n", time.Since(start).Round(time.Second), raw, needed)
+		if !needed {
+			fmt.Println("Would not reply (classifier said NO).")
+			return nil
+		}
+	}
+
 	start := time.Now()
-	out, err := t.runner(ctx, cfg, rule, prompt)
+	reply, err := t.askMessages(cfg, rule, recent, now)
 	if err != nil {
 		return err
 	}
-	reply := ParseReply(out)
 	fmt.Printf("Claude answered in %s\n", time.Since(start).Round(time.Second))
 	if reply == "" {
 		fmt.Println("Would not reply (" + NoReplyMarker + ").")

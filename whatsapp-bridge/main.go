@@ -474,6 +474,36 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 	return true, fmt.Sprintf("Message sent to %s", recipient)
 }
 
+// sendTextAndStore sends a text message and stores it as a message from me.
+// WhatsApp does not echo a message back to the device that sent it, so without
+// this the sending bridge would never see its own message: the trigger would
+// miss its earlier replies in the conversation it reads and when it checks
+// whether a chat was already answered.
+func sendTextAndStore(client *whatsmeow.Client, messageStore *MessageStore, chatJID, text string) error {
+	if !client.IsConnected() {
+		return errors.New("not connected to WhatsApp")
+	}
+	jid, err := types.ParseJID(chatJID)
+	if err != nil {
+		return fmt.Errorf("parsing JID: %w", err)
+	}
+	resp, err := client.SendMessage(context.Background(), jid, &waProto.Message{Conversation: proto.String(text)})
+	if err != nil {
+		return fmt.Errorf("sending message: %w", err)
+	}
+	sender := ""
+	if client.Store.ID != nil {
+		sender = client.Store.ID.User
+	}
+	if err := messageStore.StoreMessage(resp.ID, chatJID, sender, text, resp.Timestamp, true,
+		"", "", "", "", nil, nil, nil, 0); err != nil {
+		// The message is out: report the gap without making it look unsent.
+		fmt.Printf("Message %s sent to %s but not stored: %v\n", resp.ID, chatJID, err)
+	}
+	fmt.Printf("[%s] → %s: %s\n", resp.Timestamp.Format("2006-01-02 15:04:05"), sender, text)
+	return nil
+}
+
 // Extract media info from a message
 func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, url string, directPath string, mediaKey []byte, fileSHA256 []byte, fileEncSHA256 []byte, fileLength uint64) {
 	if msg == nil {
@@ -579,7 +609,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, trigger
 		}
 
 		if trigger != nil {
-			trigger.OnMessage(chatJID, messageID, content, msg.Info.Timestamp)
+			trigger.OnMessage(chatJID, messageID, content, msg.Info.Timestamp, msg.Info.IsFromMe)
 		}
 	}
 }
@@ -1102,10 +1132,7 @@ func main() {
 	// The trigger reads store/triggers.json; without that file it does nothing.
 	// The send function is bound once the client exists.
 	trigger := NewTrigger(triggerConfigPath, messageStore, func(chatJID, text string) error {
-		if ok, result := sendWhatsAppMessage(client, chatJID, text, ""); !ok {
-			return errors.New(result)
-		}
-		return nil
+		return sendTextAndStore(client, messageStore, chatJID, text)
 	}, logger.Infof)
 
 	// whatsapp-bridge.exe --trigger-dry-run "<message>" [chat JID] runs Claude

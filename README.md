@@ -182,9 +182,9 @@ By default, just the metadata of the media is stored in the local database. The 
 
 For additional Claude Desktop integration troubleshooting, see the [MCP documentation](https://modelcontextprotocol.io/quickstart/server#claude-for-desktop-integration-issues). The documentation includes helpful tips for checking logs and resolving common issues.
 
-## Trigger: start Claude when a chat mentions it
+## Trigger: start Claude when a chat needs it
 
-The bridge can start a headless Claude Code run when a watched chat mentions one of a set of keywords, and send the answer back to that chat. Messages arrive in push, so there is no polling. Without `whatsapp-bridge/store/triggers.json` the trigger does nothing; the file is re-read when it changes.
+The bridge can start a headless Claude Code run when a watched chat needs an answer, and send the answer back to that chat. Messages arrive in push, so there is no polling. Without `whatsapp-bridge/store/triggers.json` the trigger does nothing; the file is re-read when it changes.
 
 ```json
 {
@@ -198,14 +198,16 @@ The bridge can start a headless Claude Code run when a watched chat mentions one
       "contact_name": "Lisa",
       "keywords": ["Claude", "Claudio"],
       "workdir": "C:\\s\\some-project",
-      "prompt_file": "C:\\s\\some-project\\trigger-prompt.md"
+      "prompt_file": "C:\\s\\some-project\\trigger-prompt.md",
+      "classifier_prompt_file": "C:\\s\\some-project\\trigger-filter.md"
     }
   ]
 }
 ```
 
-- Keywords match as whole words, ignoring case. Messages starting with `reply_prefix` (the trigger's own replies) and messages older than `max_age_seconds` (120; the backlog delivered after a reconnect) never trigger.
-- A burst of messages is answered once: the run starts `debounce_seconds` (10) after the last message in the chat, at most `max_debounce_seconds` (60) after the first.
-- Claude runs in `workdir` with the prompt file, the last `context_messages` (30) messages and the marker of the new ones on stdin. By default it gets only `Read`, `Grep`, `Glob` and `WebSearch` and no MCP server (`claude_args` overrides this). It prints the reply, or `NO_REPLY` when the message was not meant for it. Only the bridge sends, and only to the chat that triggered the run.
+- **Keywords answer at once.** A message naming a keyword (whole word, any case) starts a run straight away. Keywords count only in the message's own text: a quoted message never reaches the trigger. Keywords arriving while a run is going queue one more run.
+- **Other messages go through a filter.** With `classifier_prompt_file`, any other message from the contact opens a batch. Every message in the chat, from either side, pushes it back until the chat has been silent for `debounce_seconds` (10), at most `max_debounce_seconds` (60) after the first. Then a small model (`claude -p --model haiku`, no tools: `classifier_args` overrides it) reads the recent conversation with the prompt file and ends with `VERDICT: YES` or `VERDICT: NO`. Only a YES starts the full run, which can still decide not to answer. Without `classifier_prompt_file` only keywords start a run.
+- Messages starting with `reply_prefix` (the trigger's own replies) and messages older than `max_age_seconds` (120; the backlog delivered after a reconnect) never start anything. The owner's own messages never open a batch.
+- Claude runs in `workdir` with the prompt file, the last `context_messages` (30) messages and the marker of the new ones on stdin. By default it gets only `Read`, `Grep`, `Glob` and `WebSearch` and no MCP server (`claude_args` overrides this). It prints the reply, or `NO_REPLY` when the message was not meant for it. Only the bridge sends, and only to the chat that triggered the run; it also stores the reply it sent, since WhatsApp does not echo a message back to the device that sent it.
 - **More than one PC on the same number:** every linked device receives every message. Run one bridge as `"role": "primary"`, the others as `"fallback"`: a fallback waits `fallback_delay_seconds` (420) and answers only if no message starting with `reply_prefix` reached the chat since the trigger. `"off"` disables the trigger.
-- Try a rule without sending anything: `whatsapp-bridge.exe --trigger-dry-run "<message>" [chat JID]` runs Claude on the stored conversation plus that message and prints the reply.
+- Try a rule without sending anything: `whatsapp-bridge.exe --trigger-dry-run "<message>" [chat JID]` runs the filter (for a message without keywords) and Claude on the stored conversation plus that message, and prints the verdict and the reply.
