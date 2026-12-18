@@ -39,6 +39,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 // triggerConfigPath is where the bridge looks for the trigger configuration.
@@ -192,6 +193,34 @@ func (cfg *TriggerConfig) RuleFor(chatJID string) *TriggerRule {
 	return nil
 }
 
+// StripReplyPrefix removes any reply prefix the run wrote itself: it sees its
+// earlier replies in the conversation and may copy the prefix, which the bridge
+// adds anyway. The bare form without leading symbols ("Claude:" for
+// "🤖 Claude:") counts too.
+func (cfg *TriggerConfig) StripReplyPrefix(reply string) string {
+	full := strings.TrimSpace(cfg.ReplyPrefix)
+	bare := strings.TrimLeftFunc(full, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) })
+	text := strings.TrimSpace(reply)
+	for {
+		trimmed := text
+		for _, p := range []string{full, bare} {
+			if p != "" && strings.HasPrefix(trimmed, p) {
+				trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, p))
+				break
+			}
+		}
+		if trimmed == text {
+			return text
+		}
+		text = trimmed
+	}
+}
+
+// FormatReply puts the reply prefix in front of a reply, once.
+func (cfg *TriggerConfig) FormatReply(reply string) string {
+	return strings.TrimSpace(cfg.ReplyPrefix) + " " + cfg.StripReplyPrefix(reply)
+}
+
 // IsReply reports whether a message is a reply the trigger sent.
 func (cfg *TriggerConfig) IsReply(content string) bool {
 	return strings.HasPrefix(strings.TrimSpace(content), strings.TrimSpace(cfg.ReplyPrefix))
@@ -241,6 +270,10 @@ func TranscriptLine(cfg *TriggerConfig, rule *TriggerRule, m Message) string {
 		}
 	}
 	text := m.Content
+	if m.IsFromMe && cfg.IsReply(text) {
+		// Show earlier replies without the prefix, so the run does not copy it.
+		text = cfg.StripReplyPrefix(text)
+	}
 	if m.MediaType != "" {
 		media := "[" + m.MediaType
 		if m.Filename != "" {
@@ -532,7 +565,7 @@ func (t *Trigger) execute(chatJID string, since time.Time, classify bool) {
 		t.logf("Trigger: the primary answered in %s while this run was going, dropping its reply", chatJID)
 		return
 	}
-	text := strings.TrimSpace(cfg.ReplyPrefix) + " " + reply
+	text := cfg.FormatReply(reply)
 	if err := t.send(chatJID, text); err != nil {
 		t.logf("Trigger: sending the reply to %s failed: %v", chatJID, err)
 		return
@@ -600,7 +633,8 @@ func (t *Trigger) askMessages(cfg *TriggerConfig, rule *TriggerRule, messages []
 	if err != nil {
 		return "", err
 	}
-	return ParseReply(out), nil
+	// Strip a copied prefix first, so "🤖 Claude: NO_REPLY" still means no reply.
+	return ParseReply(cfg.StripReplyPrefix(out)), nil
 }
 
 // answeredSince reports whether a reply of ours reached the chat at or after since.
@@ -670,6 +704,6 @@ func (t *Trigger) DryRun(chatJID, extra string) error {
 		fmt.Println("Would not reply (" + NoReplyMarker + ").")
 		return nil
 	}
-	fmt.Println("Would send:\n" + strings.TrimSpace(cfg.ReplyPrefix) + " " + reply)
+	fmt.Println("Would send:\n" + cfg.FormatReply(reply))
 	return nil
 }

@@ -129,7 +129,7 @@ func TestBuildPromptMarksNewMessagesAndSpeakers(t *testing.T) {
 	for _, want := range []string{
 		"INSTRUCTIONS",
 		"   [18/12 14:00] Michael: ciao",
-		"   [18/12 14:01] Claude (you): 🤖 Claude: risposta vecchia",
+		"   [18/12 14:01] Claude (you): risposta vecchia",
 		">> [18/12 14:02] Lisa: Claudio quanti giorni ho?",
 		">> [18/12 14:03] Lisa: [image]",
 		"Claude, Coso, Claudio, Claudiano",
@@ -138,6 +138,42 @@ func TestBuildPromptMarksNewMessagesAndSpeakers(t *testing.T) {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("prompt lacks %q:\n%s", want, prompt)
 		}
+	}
+}
+
+func TestReplyPrefixIsAddedOnce(t *testing.T) {
+	// 18/12 17:01: Claude copied the prefix it saw in its earlier replies and
+	// the reply went out as "🤖 Claude: 🤖 Claude: ...".
+	cfg := testConfig(t, RolePrimary)
+	tests := map[string]string{
+		"Probabilmente sì.":                       "🤖 Claude: Probabilmente sì.",
+		"🤖 Claude: Probabilmente sì.":             "🤖 Claude: Probabilmente sì.",
+		"  🤖 Claude: 🤖 Claude: Probabilmente sì.": "🤖 Claude: Probabilmente sì.",
+		"Claude: Probabilmente sì.":               "🤖 Claude: Probabilmente sì.",
+		"Claude ha detto di sì.":                  "🤖 Claude: Claude ha detto di sì.",
+	}
+	for in, want := range tests {
+		if got := cfg.FormatReply(in); got != want {
+			t.Errorf("FormatReply(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestACopiedPrefixBeforeNoReplySendsNothing(t *testing.T) {
+	f := newTestTrigger(t, RolePrimary, "🤖 Claude: NO_REPLY", "NO", false)
+	f.message(t, "a", "c'è Claudio il collega", time.Now(), false)
+	time.Sleep(300 * time.Millisecond)
+	if runs, _, sent := f.counts(); runs != 1 || len(sent) != 0 {
+		t.Fatalf("runs = %d, sent = %v; want a run and no reply", runs, sent)
+	}
+}
+
+func TestKeywordAnswerCarriesThePrefixOnce(t *testing.T) {
+	f := newTestTrigger(t, RolePrimary, "🤖 Claude: Hai 3 giorni.", "NO", false)
+	f.message(t, "a", "Claudio quanto tempo ho?", time.Now(), false)
+	time.Sleep(300 * time.Millisecond)
+	if _, _, sent := f.counts(); len(sent) != 1 || sent[0] != testChat+"|🤖 Claude: Hai 3 giorni." {
+		t.Fatalf("sent = %v", sent)
 	}
 }
 
