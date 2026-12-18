@@ -19,6 +19,13 @@ package main
 // Keywords are matched on the message's own text: the text of a quoted message
 // never reaches the trigger (see extractTextContent).
 //
+// Media: photos and documents in the conversation are downloaded and shown to
+// the run as paths it can Read (the chat's media folder is added with
+// --add-dir). A voice note is downloaded and transcribed by transcribe_url, an
+// OpenAI-compatible /v1/audio/transcriptions endpoint such as faster-whisper in
+// Docker; the transcript becomes the message's text, so keywords and the
+// classifier see it like any other message.
+//
 // For followup_seconds after one of our replies, the contact's messages skip
 // the classifier and go straight to the full run: a "yes" to a question the run
 // asked carries no keyword and would not pass the filter.
@@ -42,6 +49,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"mime/multipart"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -101,6 +111,10 @@ type TriggerConfig struct {
 	TaskTimeoutSeconds   int           `json:"task_timeout_seconds"`
 	MaxAttachmentMB      int           `json:"max_attachment_mb"`
 	TaskFailedText       string        `json:"task_failed_text"`
+	TranscribeURL        string        `json:"transcribe_url"`
+	TranscribeModel      string        `json:"transcribe_model"`
+	TranscribeLanguage   string        `json:"transcribe_language"`
+	TranscribeTimeoutSec int           `json:"transcribe_timeout_seconds"`
 	ClaudePath           string        `json:"claude_path"`
 	ClaudeArgs           []string      `json:"claude_args"`
 	ClassifierArgs       []string      `json:"classifier_args"`
@@ -167,6 +181,7 @@ func ParseTriggerConfig(data []byte) (*TriggerConfig, error) {
 	setDefault(&cfg.FollowupSeconds, 600)
 	setDefault(&cfg.TaskTimeoutSeconds, 900)
 	setDefault(&cfg.MaxAttachmentMB, 50)
+	setDefault(&cfg.TranscribeTimeoutSec, 300)
 	if cfg.ClaudePath == "" {
 		cfg.ClaudePath = "claude"
 	}
@@ -421,6 +436,7 @@ func BuildPrompt(cfg *TriggerConfig, rule *TriggerRule, instructions string, mes
 	b.WriteString("\n\n---\n\n")
 	fmt.Fprintf(&b, "WhatsApp chat between %s and %s. Your trigger words: %s.\n",
 		cfg.OwnerName, rule.ContactName, strings.Join(rule.Keywords, ", "))
+	b.WriteString(mediaNote)
 	fmt.Fprintf(&b, "Messages marked with >> arrived since the one that triggered you (%s).\n\n",
 		since.Local().Format("02/01 15:04:05"))
 	writeTranscript(&b, cfg, rule, messages, since)
@@ -428,12 +444,17 @@ func BuildPrompt(cfg *TriggerConfig, rule *TriggerRule, instructions string, mes
 	return b.String()
 }
 
+// mediaNote tells the run how media appear in the transcript.
+const mediaNote = "Photos and documents appear as [image <path>] or [document <path>]: open the path with the Read tool to see them. " +
+	"Voice notes appear as [audio] followed by their transcript (automatic, it may contain mistakes).\n"
+
 // BuildTaskPrompt asks the task run to do what an earlier run asked for.
 func BuildTaskPrompt(cfg *TriggerConfig, rule *TriggerRule, instructions string, messages []Message, task string) string {
 	var b strings.Builder
 	b.WriteString(strings.TrimSpace(instructions))
 	b.WriteString("\n\n---\n\n")
-	fmt.Fprintf(&b, "WhatsApp chat between %s and %s, most recent last:\n\n", cfg.OwnerName, rule.ContactName)
+	fmt.Fprintf(&b, "WhatsApp chat between %s and %s, most recent last.\n", cfg.OwnerName, rule.ContactName)
+	b.WriteString(mediaNote + "\n")
 	writeTranscript(&b, cfg, rule, messages, time.Now().Add(time.Hour))
 	fmt.Fprintf(&b, "\nThe task, as the conversation agreed it: %s\n", task)
 	fmt.Fprintf(&b, "\nWhen done, reply with the WhatsApp message to send to %s, followed by one %s line per file to send.\n",
@@ -456,6 +477,10 @@ func BuildClassifierPrompt(cfg *TriggerConfig, rule *TriggerRule, instructions s
 
 // runCLI runs Claude Code in the rule's working folder with the prompt on stdin.
 func runCLI(ctx context.Context, cfg *TriggerConfig, rule *TriggerRule, args []string, prompt string) (string, error) {
+	if dir := MediaDir(rule.ChatJID); dir != "" {
+		// Last, so it also ends a variadic flag such as --allowedTools.
+		args = append(append([]string(nil), args...), "--add-dir", dir)
+	}
 	cmd := exec.CommandContext(ctx, cfg.ClaudePath, args...)
 	cmd.Dir = rule.Workdir
 	cmd.Stdin = strings.NewReader(prompt)
@@ -466,6 +491,69 @@ func runCLI(ctx context.Context, cfg *TriggerConfig, rule *TriggerRule, args []s
 		return "", fmt.Errorf("%v: %s", err, strings.TrimSpace(stderr.String()))
 	}
 	return stdout.String(), nil
+}
+
+// MediaDir is the absolute folder where the bridge downloads a chat's media,
+// or "" when it does not exist yet.
+func MediaDir(chatJID string) string {
+	dir, err := filepath.Abs(filepath.Join("store", strings.ReplaceAll(chatJID, ":", "_")))
+	if err != nil {
+		return ""
+	}
+	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+		return ""
+	}
+	return dir
+}
+
+// Transcribe sends an audio file to an OpenAI-compatible transcription
+// endpoint and returns the text.
+func Transcribe(ctx context.Context, cfg *TriggerConfig, path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	var body bytes.Buffer
+	w := multipart.NewWriter(&body)
+	part, err := w.CreateFormFile("file", filepath.Base(path))
+	if err != nil {
+		return "", err
+	}
+	if _, err := io.Copy(part, f); err != nil {
+		return "", err
+	}
+	if cfg.TranscribeModel != "" {
+		w.WriteField("model", cfg.TranscribeModel)
+	}
+	if cfg.TranscribeLanguage != "" {
+		w.WriteField("language", cfg.TranscribeLanguage)
+	}
+	w.WriteField("response_format", "json")
+	if err := w.Close(); err != nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.TranscribeURL, &body)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", w.FormDataContentType())
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("transcription returned %s: %s", resp.Status, strings.TrimSpace(string(data)))
+	}
+	var out struct {
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		return "", fmt.Errorf("transcription answer is not JSON: %w", err)
+	}
+	return strings.TrimSpace(out.Text), nil
 }
 
 // RunClaude runs the full answer.
@@ -498,6 +586,8 @@ type Trigger struct {
 	store      *MessageStore
 	send       func(chatJID, text string) error
 	sendFile   func(chatJID, path string) error
+	fetchMedia func(chatJID, messageID string) (string, error)
+	transcribe func(ctx context.Context, cfg *TriggerConfig, path string) (string, error)
 	taskRunner runnerFunc
 	runner     runnerFunc
 	classifier runnerFunc
@@ -523,6 +613,7 @@ func NewTrigger(path string, store *MessageStore, send func(chatJID, text string
 		runner:        RunClaude,
 		classifier:    RunClassifier,
 		taskRunner:    RunTask,
+		transcribe:    Transcribe,
 		logf:          logf,
 		now:           time.Now,
 		sleep:         time.Sleep,
@@ -563,7 +654,66 @@ func (t *Trigger) config() *TriggerConfig {
 
 // OnMessage is called for every message the bridge stored. content is the
 // message's own text, without any quoted message.
-func (t *Trigger) OnMessage(chatJID, messageID, content string, sent time.Time, fromMe bool) {
+func (t *Trigger) OnMessage(chatJID, messageID, content, mediaType string, sent time.Time, fromMe bool) {
+	t.mu.Lock()
+	cfg := t.config()
+	if cfg == nil || cfg.Role == RoleOff {
+		t.mu.Unlock()
+		return
+	}
+	rule := cfg.RuleFor(chatJID)
+	if rule == nil {
+		t.mu.Unlock()
+		return
+	}
+	now := t.now()
+	key := chatJID + "/" + messageID
+	_, done := t.seen[key]
+	// A voice note is transcribed first; its transcript then goes through the
+	// keywords and the classifier like any text.
+	if mediaType == "audio" && strings.TrimSpace(content) == "" && !done && cfg.TranscribeURL != "" &&
+		t.fetchMedia != nil && cfg.Watches(content, sent, now) {
+		t.seen[key] = now
+		t.mu.Unlock()
+		go t.transcribeAndHandle(cfg, chatJID, messageID, sent, fromMe)
+		return
+	}
+	t.mu.Unlock()
+	t.handleText(chatJID, messageID, content, sent, fromMe, false)
+}
+
+// transcribeAndHandle downloads and transcribes a voice note, stores the
+// transcript as the message's text and handles it like a text message.
+func (t *Trigger) transcribeAndHandle(cfg *TriggerConfig, chatJID, messageID string, sent time.Time, fromMe bool) {
+	path, err := t.fetchMedia(chatJID, messageID)
+	if err != nil {
+		t.logf("Trigger: cannot download voice note %s in %s: %v", messageID, chatJID, err)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(cfg.TranscribeTimeoutSec)*time.Second)
+	defer cancel()
+	start := time.Now()
+	text, err := t.transcribe(ctx, cfg, path)
+	if err != nil {
+		t.logf("Trigger: cannot transcribe voice note %s in %s: %v", messageID, chatJID, err)
+		return
+	}
+	if text == "" {
+		t.logf("Trigger: voice note %s in %s has no speech", messageID, chatJID)
+		return
+	}
+	if err := t.store.SetContent(messageID, chatJID, text); err != nil {
+		t.logf("Trigger: cannot store the transcript of %s: %v", messageID, err)
+	}
+	t.logf("Trigger: transcribed voice note %s in %s in %s (%d characters)", messageID, chatJID, time.Since(start).Round(time.Second), len(text))
+	// The transcription may take longer than max_age_seconds: the age was
+	// checked when the voice note arrived.
+	t.handleText(chatJID, messageID, text, sent, fromMe, true)
+}
+
+// handleText decides what a text message (or a transcript) starts. With
+// transcribed, the message was already checked for age and marked as seen.
+func (t *Trigger) handleText(chatJID, messageID, content string, sent time.Time, fromMe, transcribed bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -577,7 +727,15 @@ func (t *Trigger) OnMessage(chatJID, messageID, content string, sent time.Time, 
 	}
 	now := t.now()
 	key := chatJID + "/" + messageID
-	if _, done := t.seen[key]; done || !cfg.Watches(content, sent, now) {
+	// ageNow is the time the message's age is measured at: for a transcript,
+	// its arrival, as the age was checked then.
+	ageNow := now
+	if transcribed {
+		ageNow = sent
+		if cfg.IsReply(content) {
+			return
+		}
+	} else if _, done := t.seen[key]; done || !cfg.Watches(content, sent, now) {
 		return
 	}
 	t.seen[key] = now
@@ -589,7 +747,7 @@ func (t *Trigger) OnMessage(chatJID, messageID, content string, sent time.Time, 
 
 	// A keyword answers at once. The run reads the whole recent conversation, so
 	// it also covers a batch waiting for silence.
-	if cfg.Mentions(rule, content, sent, now) {
+	if cfg.Mentions(rule, content, sent, ageNow) {
 		if p, ok := t.pending[chatJID]; ok {
 			p.timer.Stop()
 			delete(t.pending, chatJID)
@@ -782,7 +940,7 @@ func (t *Trigger) runTask(cfg *TriggerConfig, rule *TriggerRule, task string) (s
 	if err != nil {
 		return "", err
 	}
-	prompt := BuildTaskPrompt(cfg, rule, string(instructions), recent, task)
+	prompt := BuildTaskPrompt(cfg, rule, string(instructions), t.withMediaPaths(rule.ChatJID, recent), task)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(cfg.TaskTimeoutSeconds)*time.Second)
 	defer cancel()
 	out, err := t.taskRunner(ctx, cfg, rule, prompt)
@@ -790,6 +948,34 @@ func (t *Trigger) runTask(cfg *TriggerConfig, rule *TriggerRule, task string) (s
 		return "", err
 	}
 	return ParseReply(cfg.StripReplyPrefix(out)), nil
+}
+
+// readableMedia are the media types the run can open with Read.
+var readableMedia = map[string]bool{"image": true, "document": true}
+
+// withMediaPaths returns a copy of messages where each photo or document shows
+// its local path in place of its file name, downloading it when needed. A file
+// that cannot be downloaded (WhatsApp keeps media for a limited time) is marked
+// as not available.
+func (t *Trigger) withMediaPaths(chatJID string, messages []Message) []Message {
+	out := append([]Message(nil), messages...)
+	if t.fetchMedia == nil {
+		return out
+	}
+	for i := range out {
+		m := &out[i]
+		if !readableMedia[m.MediaType] || m.ID == "" {
+			continue
+		}
+		path, err := t.fetchMedia(chatJID, m.ID)
+		if err != nil {
+			t.logf("Trigger: cannot download %s %s in %s: %v", m.MediaType, m.ID, chatJID, err)
+			m.Filename = strings.TrimSpace(m.Filename + " (not available)")
+			continue
+		}
+		m.Filename = path
+	}
+	return out
 }
 
 // recentMessages returns the last n messages of the chat, oldest first.
@@ -845,7 +1031,7 @@ func (t *Trigger) askMessages(cfg *TriggerConfig, rule *TriggerRule, messages []
 	if err != nil {
 		return "", fmt.Errorf("reading prompt file: %w", err)
 	}
-	prompt := BuildPrompt(cfg, rule, string(instructions), messages, since)
+	prompt := BuildPrompt(cfg, rule, string(instructions), t.withMediaPaths(rule.ChatJID, messages), since)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(cfg.TimeoutSeconds)*time.Second)
 	defer cancel()
 	out, err := t.runner(ctx, cfg, rule, prompt)

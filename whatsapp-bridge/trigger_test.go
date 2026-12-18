@@ -2,6 +2,9 @@ package main
 
 import (
 	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -239,6 +242,7 @@ type fakeTrigger struct {
 	taskRuns    int
 	taskReply   string
 	taskPrompt  string
+	lastPrompt  string
 	files       []string
 	dir         string
 }
@@ -296,6 +300,7 @@ func newTestTrigger(t *testing.T, role, reply, verdict string, classifier bool, 
 		f.fmu.Lock()
 		defer f.fmu.Unlock()
 		f.runs++
+		f.lastPrompt = prompt
 		return f.reply, nil
 	}
 	f.classifier = func(ctx context.Context, cfg *TriggerConfig, rule *TriggerRule, prompt string) (string, error) {
@@ -334,7 +339,7 @@ func (f *fakeTrigger) stored(t *testing.T, id, content string, at time.Time, fro
 func (f *fakeTrigger) message(t *testing.T, id, content string, at time.Time, fromMe bool) {
 	t.Helper()
 	f.stored(t, id, content, at, fromMe)
-	f.OnMessage(testChat, id, content, at, fromMe)
+	f.OnMessage(testChat, id, content, "", at, fromMe)
 }
 
 func TestKeywordAnswersAtOnce(t *testing.T) {
@@ -361,7 +366,7 @@ func TestKeywordsDuringARunQueueOneMoreRun(t *testing.T) {
 	<-f.runsStarted // the first run is going
 	f.message(t, "b", "Claudio e per la 104?", now, false)
 	f.message(t, "c", "Claudio rispondi", now, false)
-	f.OnMessage("other@lid", "z", "Claudio", now, false)
+	f.OnMessage("other@lid", "z", "Claudio", "", now, false)
 	f.runGate <- struct{}{}
 	<-f.runsStarted
 	f.runGate <- struct{}{}
@@ -596,5 +601,91 @@ func TestATaskNeedsATaskPrompt(t *testing.T) {
 	defer f.fmu.Unlock()
 	if f.taskRuns != 0 || len(f.sent) != 1 {
 		t.Fatalf("task runs = %d, sent = %v; without task_prompt_file only the text goes out", f.taskRuns, f.sent)
+	}
+}
+
+func TestTranscribeSendsTheFileAndReadsTheText(t *testing.T) {
+	var gotModel, gotLang, gotFile string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.ParseMultipartForm(1 << 20)
+		gotModel, gotLang = r.FormValue("model"), r.FormValue("language")
+		if f, _, err := r.FormFile("file"); err == nil {
+			data, _ := io.ReadAll(f)
+			gotFile = string(data)
+		}
+		w.Write([]byte(`{"text":"  Claudio, quanti giorni ho?  "}`))
+	}))
+	defer srv.Close()
+	audio := filepath.Join(t.TempDir(), "voice.ogg")
+	os.WriteFile(audio, []byte("OGG"), 0644)
+	cfg := &TriggerConfig{TranscribeURL: srv.URL, TranscribeModel: "m", TranscribeLanguage: "it"}
+
+	text, err := Transcribe(context.Background(), cfg, audio)
+	if err != nil || text != "Claudio, quanti giorni ho?" {
+		t.Fatalf("text = %q, err = %v", text, err)
+	}
+	if gotModel != "m" || gotLang != "it" || gotFile != "OGG" {
+		t.Errorf("model = %q, language = %q, file = %q", gotModel, gotLang, gotFile)
+	}
+}
+
+func TestAVoiceNoteIsTranscribedAndItsKeywordAnswersAtOnce(t *testing.T) {
+	f := newTestTrigger(t, RolePrimary, "Hai 3 giorni.", "NO", true)
+	// Turn transcription on.
+	cfgPath := f.path
+	data, _ := os.ReadFile(cfgPath)
+	os.WriteFile(cfgPath, []byte(strings.Replace(string(data), `"debounce_seconds":1,`, `"debounce_seconds":1,"transcribe_url":"http://x",`, 1)), 0644)
+	f.fetchMedia = func(chat, id string) (string, error) { return "voice.ogg", nil }
+	f.transcribe = func(ctx context.Context, cfg *TriggerConfig, path string) (string, error) {
+		return "Claudio quanti giorni di congedo ho?", nil
+	}
+	now := time.Now()
+	f.store.StoreChat(testChat, "Lisa", now)
+	f.store.StoreMessage("v", testChat, "x", "", now, false, "audio", "", "", "", nil, nil, nil, 0)
+	f.OnMessage(testChat, "v", "", "audio", now, false)
+
+	time.Sleep(400 * time.Millisecond)
+	runs, classifies, sent := f.counts()
+	if runs != 1 || classifies != 0 || len(sent) != 1 {
+		t.Fatalf("runs = %d, classifies = %d, sent = %v; the transcript's keyword must answer at once", runs, classifies, sent)
+	}
+	stored, _ := f.store.GetMessages(testChat, 10)
+	transcript := ""
+	for _, m := range stored {
+		if m.ID == "v" {
+			transcript = m.Content
+		}
+	}
+	if transcript != "Claudio quanti giorni di congedo ho?" {
+		t.Errorf("the transcript must be stored as the message text, got %q", transcript)
+	}
+	f.fmu.Lock()
+	defer f.fmu.Unlock()
+	if !strings.Contains(f.lastPrompt, "Lisa: [audio] Claudio quanti giorni di congedo ho?") {
+		t.Errorf("the prompt must show the transcript:\n%s", f.lastPrompt)
+	}
+}
+
+func TestPhotosReachTheRunAsReadablePaths(t *testing.T) {
+	f := newTestTrigger(t, RolePrimary, "Vedo il contratto.", "NO", false)
+	f.fetchMedia = func(chat, id string) (string, error) {
+		if id == "old" {
+			return "", os.ErrNotExist
+		}
+		return `C:\media\image_` + id + `.jpg`, nil
+	}
+	now := time.Now()
+	f.store.StoreChat(testChat, "Lisa", now)
+	f.store.StoreMessage("old", testChat, "x", "", now.Add(-time.Hour), false, "image", "", "", "", nil, nil, nil, 0)
+	f.store.StoreMessage("p", testChat, "x", "il contratto", now.Add(-time.Second), false, "image", "", "", "", nil, nil, nil, 0)
+	f.message(t, "a", "Claudio leggi la foto", now, false)
+
+	time.Sleep(300 * time.Millisecond)
+	f.fmu.Lock()
+	defer f.fmu.Unlock()
+	for _, want := range []string{`Lisa: [image C:\media\image_p.jpg] il contratto`, "Lisa: [image (not available)]", "open the path with the Read tool"} {
+		if !strings.Contains(f.lastPrompt, want) {
+			t.Errorf("prompt lacks %q:\n%s", want, f.lastPrompt)
+		}
 	}
 }

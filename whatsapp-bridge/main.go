@@ -37,6 +37,7 @@ import (
 
 // Message represents a chat message for our client
 type Message struct {
+	ID        string
 	Time      time.Time
 	Sender    string
 	Content   string
@@ -146,10 +147,17 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 	return err
 }
 
+// SetContent replaces the text of a stored message, for example with the
+// transcript of a voice note.
+func (store *MessageStore) SetContent(id, chatJID, content string) error {
+	_, err := store.db.Exec("UPDATE messages SET content = ? WHERE id = ? AND chat_jid = ?", content, id, chatJID)
+	return err
+}
+
 // Get messages from a chat
 func (store *MessageStore) GetMessages(chatJID string, limit int) ([]Message, error) {
 	rows, err := store.db.Query(
-		"SELECT sender, content, timestamp, is_from_me, media_type, filename FROM messages WHERE chat_jid = ? ORDER BY timestamp DESC LIMIT ?",
+		"SELECT id, sender, content, timestamp, is_from_me, media_type, filename FROM messages WHERE chat_jid = ? ORDER BY timestamp DESC LIMIT ?",
 		chatJID, limit,
 	)
 	if err != nil {
@@ -161,7 +169,7 @@ func (store *MessageStore) GetMessages(chatJID string, limit int) ([]Message, er
 	for rows.Next() {
 		var msg Message
 		var timestamp time.Time
-		err := rows.Scan(&msg.Sender, &msg.Content, &timestamp, &msg.IsFromMe, &msg.MediaType, &msg.Filename)
+		err := rows.Scan(&msg.ID, &msg.Sender, &msg.Content, &timestamp, &msg.IsFromMe, &msg.MediaType, &msg.Filename)
 		if err != nil {
 			return nil, err
 		}
@@ -609,7 +617,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, trigger
 		}
 
 		if trigger != nil {
-			trigger.OnMessage(chatJID, messageID, content, msg.Info.Timestamp, msg.Info.IsFromMe)
+			trigger.OnMessage(chatJID, messageID, content, mediaType, msg.Info.Timestamp, msg.Info.IsFromMe)
 		}
 	}
 }
@@ -1134,6 +1142,10 @@ func main() {
 	trigger := NewTrigger(triggerConfigPath, messageStore, func(chatJID, text string) error {
 		return sendTextAndStore(client, messageStore, chatJID, text)
 	}, logger.Infof)
+	trigger.fetchMedia = func(chatJID, messageID string) (string, error) {
+		_, _, _, path, err := downloadMedia(client, messageStore, messageID, chatJID)
+		return path, err
+	}
 	trigger.sendFile = func(chatJID, path string) error {
 		if ok, result := sendWhatsAppMessage(client, chatJID, "", path); !ok {
 			return errors.New(result)
