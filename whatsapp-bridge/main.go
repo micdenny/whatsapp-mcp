@@ -1134,6 +1134,12 @@ func main() {
 	trigger := NewTrigger(triggerConfigPath, messageStore, func(chatJID, text string) error {
 		return sendTextAndStore(client, messageStore, chatJID, text)
 	}, logger.Infof)
+	trigger.sendFile = func(chatJID, path string) error {
+		if ok, result := sendWhatsAppMessage(client, chatJID, "", path); !ok {
+			return errors.New(result)
+		}
+		return nil
+	}
 
 	// whatsapp-bridge.exe --trigger-dry-run "<message>" [chat JID] runs Claude
 	// on the stored conversation plus that message and prints the reply,

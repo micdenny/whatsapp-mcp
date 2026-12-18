@@ -199,7 +199,9 @@ The bridge can start a headless Claude Code run when a watched chat needs an ans
       "keywords": ["Claude", "Claudio"],
       "workdir": "C:\\s\\some-project",
       "prompt_file": "C:\\s\\some-project\\trigger-prompt.md",
-      "classifier_prompt_file": "C:\\s\\some-project\\trigger-filter.md"
+      "classifier_prompt_file": "C:\\s\\some-project\\trigger-filter.md",
+      "task_prompt_file": "C:\\s\\some-project\\trigger-task.md",
+      "task_args": ["-p", "--permission-mode", "dontAsk", "--allowedTools", "Read", "Write", "Edit"]
     }
   ]
 }
@@ -210,4 +212,6 @@ The bridge can start a headless Claude Code run when a watched chat needs an ans
 - Messages starting with `reply_prefix` (the trigger's own replies) and messages older than `max_age_seconds` (120; the backlog delivered after a reconnect) never start anything. The owner's own messages never open a batch.
 - Claude runs in `workdir` with the prompt file, the last `context_messages` (30) messages and the marker of the new ones on stdin. By default it gets only `Read`, `Grep`, `Glob` and `WebSearch` and no MCP server (`claude_args` overrides this). It prints the reply, or `NO_REPLY` when the message was not meant for it. Only the bridge sends, and only to the chat that triggered the run; it also stores the reply it sent, since WhatsApp does not echo a message back to the device that sent it.
 - **More than one PC on the same number:** every linked device receives every message. Run one bridge as `"role": "primary"`, the others as `"fallback"`: a fallback waits `fallback_delay_seconds` (420) and answers only if no message starting with `reply_prefix` reached the chat since the trigger. `"off"` disables the trigger.
-- Try a rule without sending anything: `whatsapp-bridge.exe --trigger-dry-run "<message>" [chat JID]` runs the filter (for a message without keywords) and Claude on the stored conversation plus that message, and prints the verdict and the reply.
+- **Files and tasks.** The run may end its answer with directive lines. `ATTACH: <path>` sends a file of the rule's `workdir` (never outside it, never `.git` or `.claude`, at most `max_attachment_mb`, 50) to the same chat. `TASK: <what to do>` starts a second run with the rule's `task_prompt_file` and `task_args`, which say what it may do (for example writing files, a few allowed commands, a Drive server, `--chrome`); give it `--permission-mode dontAsk` so anything not on its allow list is denied. Its answer and `ATTACH:` lines go to the same chat; it cannot start another task. It times out after `task_timeout_seconds` (900); on failure the chat gets `task_failed_text`, if set.
+- **Follow-ups.** For `followup_seconds` (600) after one of our replies, the contact's messages skip the classifier and go straight to the run: a "yes" to a question it asked carries no keyword.
+- Try a rule without sending anything: `whatsapp-bridge.exe --trigger-dry-run "<message>" [chat JID]` runs the filter (for a message without keywords) and Claude on the stored conversation plus that message, and prints the verdict, the reply, the files it would attach and the task it would start (a dry run never runs a task).

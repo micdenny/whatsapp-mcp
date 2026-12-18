@@ -236,6 +236,11 @@ type fakeTrigger struct {
 	verdict     string
 	runGate     chan struct{} // when set, each run waits for a value from it
 	runsStarted chan struct{}
+	taskRuns    int
+	taskReply   string
+	taskPrompt  string
+	files       []string
+	dir         string
 }
 
 func (f *fakeTrigger) counts() (runs, classifies int, sent []string) {
@@ -246,7 +251,7 @@ func (f *fakeTrigger) counts() (runs, classifies int, sent []string) {
 
 // newTestTrigger writes a configuration with a 1 second silence window. With
 // classifier, the rule has a classifier prompt file.
-func newTestTrigger(t *testing.T, role, reply, verdict string, classifier bool) *fakeTrigger {
+func newTestTrigger(t *testing.T, role, reply, verdict string, classifier bool, extraRule ...string) *fakeTrigger {
 	t.Helper()
 	dir := t.TempDir()
 	wd, _ := os.Getwd()
@@ -272,10 +277,10 @@ func newTestTrigger(t *testing.T, role, reply, verdict string, classifier bool) 
 	cfg := `{"role":"` + role + `","owner_name":"Michael","reply_prefix":"🤖 Claude:",
 		"debounce_seconds":1,"fallback_delay_seconds":1,
 		"rules":[{"chat_jid":"` + testChat + `","contact_name":"Lisa","keywords":["Claudio"],
-		"workdir":"` + filepath.ToSlash(dir) + `","prompt_file":"` + filepath.ToSlash(prompt) + `"` + classifierLine + `}]}`
+		"workdir":"` + filepath.ToSlash(dir) + `","prompt_file":"` + filepath.ToSlash(prompt) + `"` + classifierLine + strings.Join(extraRule, "") + `}]}`
 	os.WriteFile(filepath.Join(dir, "store", "triggers.json"), []byte(cfg), 0644)
 
-	f := &fakeTrigger{store: store, reply: reply, verdict: verdict, runsStarted: make(chan struct{}, 10)}
+	f := &fakeTrigger{store: store, reply: reply, verdict: verdict, runsStarted: make(chan struct{}, 10), dir: dir}
 	f.Trigger = NewTrigger(filepath.Join(dir, "store", "triggers.json"), store, func(chat, text string) error {
 		f.fmu.Lock()
 		f.sent = append(f.sent, chat+"|"+text)
@@ -298,6 +303,19 @@ func newTestTrigger(t *testing.T, role, reply, verdict string, classifier bool) 
 		defer f.fmu.Unlock()
 		f.classifies++
 		return f.verdict, nil
+	}
+	f.taskRunner = func(ctx context.Context, cfg *TriggerConfig, rule *TriggerRule, prompt string) (string, error) {
+		f.fmu.Lock()
+		defer f.fmu.Unlock()
+		f.taskRuns++
+		f.taskPrompt = prompt
+		return f.taskReply, nil
+	}
+	f.sendFile = func(chat, path string) error {
+		f.fmu.Lock()
+		defer f.fmu.Unlock()
+		f.files = append(f.files, chat+"|"+filepath.Base(path))
+		return nil
 	}
 	f.sleep = func(time.Duration) {}
 	return f
@@ -475,5 +493,108 @@ func TestTriggerOffAndMissingConfigDoNothing(t *testing.T) {
 	time.Sleep(1200 * time.Millisecond)
 	if runs, classifies, sent := f.counts(); runs != 0 || classifies != 0 || len(sent) != 0 {
 		t.Fatalf("runs = %d, classifies = %d, sent = %v; want nothing", runs, classifies, sent)
+	}
+}
+
+func TestParseRunOutput(t *testing.T) {
+	out := ParseRunOutput("Ok, la preparo.\n\nATTACH: documenti/a.pdf\n**attach:** `documenti/b c.pdf`\nTASK: congedo Emily 07/01\nfine")
+	if out.Text != "Ok, la preparo.\n\nfine" {
+		t.Errorf("text = %q", out.Text)
+	}
+	if strings.Join(out.Attachments, "|") != "documenti/a.pdf|documenti/b c.pdf" {
+		t.Errorf("attachments = %q", out.Attachments)
+	}
+	if out.Task != "congedo Emily 07/01" {
+		t.Errorf("task = %q", out.Task)
+	}
+	if out := ParseRunOutput("Ti spiego il TASK: no, questa riga è testo"); out.Task != "" || out.Text == "" {
+		t.Errorf("a directive word inside a line must stay text: %+v", out)
+	}
+}
+
+func TestResolveAttachmentStaysInsideTheWorkdir(t *testing.T) {
+	root := t.TempDir()
+	os.MkdirAll(filepath.Join(root, "documenti"), 0755)
+	os.MkdirAll(filepath.Join(root, ".git"), 0755)
+	os.WriteFile(filepath.Join(root, "documenti", "a.pdf"), []byte("pdf"), 0644)
+	os.WriteFile(filepath.Join(root, "documenti", "big.pdf"), make([]byte, 2048), 0644)
+	os.WriteFile(filepath.Join(root, ".git", "config"), []byte("x"), 0644)
+	outside := filepath.Join(t.TempDir(), "secret.txt")
+	os.WriteFile(outside, []byte("x"), 0644)
+
+	if p, err := ResolveAttachment(root, "documenti/a.pdf", 1024); err != nil || filepath.Base(p) != "a.pdf" {
+		t.Errorf("a file of the workdir must resolve: %q %v", p, err)
+	}
+	for _, bad := range []string{"documenti/big.pdf", "documenti/missing.pdf", ".git/config", "../secret.txt", outside, "documenti", "documenti/../../x"} {
+		if _, err := ResolveAttachment(root, bad, 1024); err == nil {
+			t.Errorf("%q must be refused", bad)
+		}
+	}
+}
+
+func TestTaskArgsAreRequiredWithATaskPrompt(t *testing.T) {
+	_, err := ParseTriggerConfig([]byte(`{"reply_prefix":"x","rules":[{"chat_jid":"a","keywords":["k"],"workdir":".","prompt_file":"p","task_prompt_file":"t"}]}`))
+	if err == nil {
+		t.Error("a task prompt without task_args must be refused")
+	}
+}
+
+func TestAYesAfterOurQuestionSkipsTheClassifier(t *testing.T) {
+	f := newTestTrigger(t, RolePrimary, "Ok, la preparo.", "NO", true)
+	now := time.Now()
+	f.stored(t, "q", "🤖 Claude: Congedo per Emily dal 07/01 al 09/01. Confermi?", now.Add(-2*time.Minute), true)
+	f.message(t, "a", "sì", now, false)
+	time.Sleep(1300 * time.Millisecond)
+	if runs, classifies, sent := f.counts(); runs != 1 || classifies != 0 || len(sent) != 1 {
+		t.Fatalf("runs = %d, classifies = %d, sent = %v; a reply to our question must go straight to the run", runs, classifies, sent)
+	}
+}
+
+func TestAnOldReplyDoesNotOpenTheFollowup(t *testing.T) {
+	f := newTestTrigger(t, RolePrimary, "risposta", "NO", true)
+	now := time.Now()
+	f.stored(t, "q", "🤖 Claude: Confermi?", now.Add(-time.Hour), true)
+	f.message(t, "a", "sì", now, false)
+	time.Sleep(1300 * time.Millisecond)
+	if runs, classifies, _ := f.counts(); runs != 0 || classifies != 1 {
+		t.Fatalf("runs = %d, classifies = %d; an hour-old reply must leave the message to the classifier", runs, classifies)
+	}
+}
+
+func TestATaskRunsAndSendsItsAnswerAndFiles(t *testing.T) {
+	f := newTestTrigger(t, RolePrimary, "Ok, la preparo.\nTASK: congedo Emily 07/01-09/01", "NO", false,
+		`,"task_prompt_file":"task.md","task_args":["-p"]`)
+	os.WriteFile(filepath.Join(f.dir, "task.md"), []byte("task instructions"), 0644)
+	os.MkdirAll(filepath.Join(f.dir, "documenti"), 0755)
+	os.WriteFile(filepath.Join(f.dir, "documenti", "domanda.pdf"), []byte("pdf"), 0644)
+	f.taskReply = "Fatto, la bozza è nella tua casella.\nATTACH: documenti/domanda.pdf\nATTACH: ../fuori.pdf\nTASK: un'altra"
+
+	f.message(t, "a", "Claudio sì, confermo", time.Now(), false)
+	time.Sleep(400 * time.Millisecond)
+	f.fmu.Lock()
+	defer f.fmu.Unlock()
+	if f.taskRuns != 1 {
+		t.Fatalf("task runs = %d, want 1", f.taskRuns)
+	}
+	if !strings.Contains(f.taskPrompt, "task instructions") || !strings.Contains(f.taskPrompt, "congedo Emily 07/01-09/01") {
+		t.Errorf("task prompt lacks the instructions or the task:\n%s", f.taskPrompt)
+	}
+	want := []string{testChat + "|🤖 Claude: Ok, la preparo.", testChat + "|🤖 Claude: Fatto, la bozza è nella tua casella."}
+	if strings.Join(f.sent, "\n") != strings.Join(want, "\n") {
+		t.Errorf("sent = %q, want %q", f.sent, want)
+	}
+	if len(f.files) != 1 || f.files[0] != testChat+"|domanda.pdf" {
+		t.Errorf("files = %v; want only the file inside the workdir", f.files)
+	}
+}
+
+func TestATaskNeedsATaskPrompt(t *testing.T) {
+	f := newTestTrigger(t, RolePrimary, "Ok.\nTASK: congedo", "NO", false)
+	f.message(t, "a", "Claudio sì", time.Now(), false)
+	time.Sleep(300 * time.Millisecond)
+	f.fmu.Lock()
+	defer f.fmu.Unlock()
+	if f.taskRuns != 0 || len(f.sent) != 1 {
+		t.Fatalf("task runs = %d, sent = %v; without task_prompt_file only the text goes out", f.taskRuns, f.sent)
 	}
 }

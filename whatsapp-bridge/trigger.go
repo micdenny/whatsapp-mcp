@@ -19,6 +19,16 @@ package main
 // Keywords are matched on the message's own text: the text of a quoted message
 // never reaches the trigger (see extractTextContent).
 //
+// For followup_seconds after one of our replies, the contact's messages skip
+// the classifier and go straight to the full run: a "yes" to a question the run
+// asked carries no keyword and would not pass the filter.
+//
+// The run's output may end with directive lines the bridge acts on:
+//   - "ATTACH: <path>" sends a file of the rule's workdir to the same chat;
+//   - "TASK: <what to do>" starts a second run, with the rule's task_prompt_file
+//     and task_args (which may allow writing), whose answer and ATTACH lines go
+//     to the same chat. A task run cannot start another task.
+//
 // Several devices linked to the same WhatsApp number all receive every message.
 // To answer once, one bridge runs as "primary" and answers at once, and any
 // other runs as "fallback": it waits, and answers only if no reply carrying the
@@ -34,6 +44,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -69,6 +80,8 @@ type TriggerRule struct {
 	Workdir              string   `json:"workdir"`
 	PromptFile           string   `json:"prompt_file"`
 	ClassifierPromptFile string   `json:"classifier_prompt_file"`
+	TaskPromptFile       string   `json:"task_prompt_file"`
+	TaskArgs             []string `json:"task_args"`
 
 	keywordRe *regexp.Regexp
 }
@@ -84,6 +97,10 @@ type TriggerConfig struct {
 	MaxAgeSeconds        int           `json:"max_age_seconds"`
 	TimeoutSeconds       int           `json:"timeout_seconds"`
 	ContextMessages      int           `json:"context_messages"`
+	FollowupSeconds      int           `json:"followup_seconds"`
+	TaskTimeoutSeconds   int           `json:"task_timeout_seconds"`
+	MaxAttachmentMB      int           `json:"max_attachment_mb"`
+	TaskFailedText       string        `json:"task_failed_text"`
 	ClaudePath           string        `json:"claude_path"`
 	ClaudeArgs           []string      `json:"claude_args"`
 	ClassifierArgs       []string      `json:"classifier_args"`
@@ -92,12 +109,14 @@ type TriggerConfig struct {
 
 // DefaultClaudeArgs runs Claude Code headless with read-only tools and no MCP
 // servers, so the run cannot send messages or change anything by itself: only
-// the bridge sends, and only to the chat that triggered the run.
+// the bridge sends, and only to the chat that triggered the run. dontAsk denies
+// whatever the allow list does not name, whatever the user's default mode is.
 var DefaultClaudeArgs = []string{
 	"-p",
 	"--output-format", "text",
 	"--tools", "Read,Grep,Glob,WebSearch",
 	"--allowedTools", "Read,Grep,Glob,WebSearch",
+	"--permission-mode", "dontAsk",
 	"--strict-mcp-config",
 	"--no-session-persistence",
 }
@@ -109,6 +128,7 @@ var DefaultClassifierArgs = []string{
 	"--model", "haiku",
 	"--output-format", "text",
 	"--tools", "",
+	"--permission-mode", "dontAsk",
 	"--strict-mcp-config",
 	"--no-session-persistence",
 }
@@ -144,6 +164,9 @@ func ParseTriggerConfig(data []byte) (*TriggerConfig, error) {
 	setDefault(&cfg.MaxAgeSeconds, 120)
 	setDefault(&cfg.TimeoutSeconds, 300)
 	setDefault(&cfg.ContextMessages, 30)
+	setDefault(&cfg.FollowupSeconds, 600)
+	setDefault(&cfg.TaskTimeoutSeconds, 900)
+	setDefault(&cfg.MaxAttachmentMB, 50)
 	if cfg.ClaudePath == "" {
 		cfg.ClaudePath = "claude"
 	}
@@ -163,6 +186,9 @@ func ParseTriggerConfig(data []byte) (*TriggerConfig, error) {
 		}
 		if r.ContactName == "" {
 			r.ContactName = "Contact"
+		}
+		if r.TaskPromptFile != "" && len(r.TaskArgs) == 0 {
+			return nil, fmt.Errorf("rule %d: task_prompt_file needs task_args, which say what the task run may do", i)
 		}
 		r.keywordRe = keywordRegexp(r.Keywords)
 	}
@@ -260,6 +286,95 @@ func ParseVerdict(output string) bool {
 	return strings.HasPrefix(last, ClassifierYes)
 }
 
+const (
+	attachDirective = "ATTACH:"
+	taskDirective   = "TASK:"
+)
+
+// RunOutput is a run's answer split into the text to send and its directives.
+type RunOutput struct {
+	Text        string
+	Attachments []string
+	Task        string
+}
+
+// ParseRunOutput takes the directive lines out of a reply. Directives are
+// whole lines starting with ATTACH: or TASK: (any case); the rest is the text.
+func ParseRunOutput(reply string) RunOutput {
+	var out RunOutput
+	var text []string
+	for _, line := range strings.Split(reply, "\n") {
+		trimmed := strings.Trim(strings.TrimSpace(line), "`*")
+		upper := strings.ToUpper(trimmed)
+		switch {
+		case strings.HasPrefix(upper, attachDirective):
+			if p := strings.Trim(trimmed[len(attachDirective):], " \t*`\"'"); p != "" {
+				out.Attachments = append(out.Attachments, p)
+			}
+		case strings.HasPrefix(upper, taskDirective):
+			if task := strings.Trim(trimmed[len(taskDirective):], " \t*`"); task != "" {
+				out.Task = task
+			}
+		default:
+			text = append(text, line)
+		}
+	}
+	out.Text = strings.TrimSpace(strings.Join(text, "\n"))
+	return out
+}
+
+// ResolveAttachment returns the absolute path of a file the run asked to send,
+// or an error when it is not a regular file inside workdir (outside .git and
+// .claude) or is larger than maxBytes.
+func ResolveAttachment(workdir, path string, maxBytes int64) (string, error) {
+	root, err := filepath.Abs(workdir)
+	if err == nil {
+		root, err = filepath.EvalSymlinks(root)
+	}
+	if err != nil {
+		return "", fmt.Errorf("workdir: %w", err)
+	}
+	p := filepath.FromSlash(path)
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(root, p)
+	}
+	real, err := filepath.EvalSymlinks(filepath.Clean(p))
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", path, err)
+	}
+	rel, err := filepath.Rel(root, real)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("%s is outside %s", path, workdir)
+	}
+	first := strings.ToLower(strings.SplitN(rel, string(filepath.Separator), 2)[0])
+	if first == ".git" || first == ".claude" {
+		return "", fmt.Errorf("%s is in %s, which is never sent", path, first)
+	}
+	info, err := os.Stat(real)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%s is not a regular file", path)
+	}
+	if info.Size() > maxBytes {
+		return "", fmt.Errorf("%s is %d bytes, over the %d limit", path, info.Size(), maxBytes)
+	}
+	return real, nil
+}
+
+// repliedWithin reports whether the last reply of ours before since is at most
+// window older than since.
+func repliedWithin(cfg *TriggerConfig, messages []Message, since time.Time, window time.Duration) bool {
+	var last time.Time
+	for _, m := range messages {
+		if m.IsFromMe && cfg.IsReply(m.Content) && m.Time.Before(since) && m.Time.After(last) {
+			last = m.Time
+		}
+	}
+	return !last.IsZero() && since.Sub(last) <= window
+}
+
 // TranscriptLine renders one stored message for the prompt.
 func TranscriptLine(cfg *TriggerConfig, rule *TriggerRule, m Message) string {
 	who := rule.ContactName
@@ -313,6 +428,19 @@ func BuildPrompt(cfg *TriggerConfig, rule *TriggerRule, instructions string, mes
 	return b.String()
 }
 
+// BuildTaskPrompt asks the task run to do what an earlier run asked for.
+func BuildTaskPrompt(cfg *TriggerConfig, rule *TriggerRule, instructions string, messages []Message, task string) string {
+	var b strings.Builder
+	b.WriteString(strings.TrimSpace(instructions))
+	b.WriteString("\n\n---\n\n")
+	fmt.Fprintf(&b, "WhatsApp chat between %s and %s, most recent last:\n\n", cfg.OwnerName, rule.ContactName)
+	writeTranscript(&b, cfg, rule, messages, time.Now().Add(time.Hour))
+	fmt.Fprintf(&b, "\nThe task, as the conversation agreed it: %s\n", task)
+	fmt.Fprintf(&b, "\nWhen done, reply with the WhatsApp message to send to %s, followed by one %s line per file to send.\n",
+		rule.ContactName, attachDirective)
+	return b.String()
+}
+
 // BuildClassifierPrompt asks the classifier whether the new messages need an answer.
 func BuildClassifierPrompt(cfg *TriggerConfig, rule *TriggerRule, instructions string, messages []Message, since time.Time) string {
 	var b strings.Builder
@@ -345,6 +473,11 @@ func RunClaude(ctx context.Context, cfg *TriggerConfig, rule *TriggerRule, promp
 	return runCLI(ctx, cfg, rule, cfg.ClaudeArgs, prompt)
 }
 
+// RunTask runs a task with the rule's task arguments.
+func RunTask(ctx context.Context, cfg *TriggerConfig, rule *TriggerRule, prompt string) (string, error) {
+	return runCLI(ctx, cfg, rule, rule.TaskArgs, prompt)
+}
+
 // RunClassifier runs the small model that decides whether a batch needs an answer.
 func RunClassifier(ctx context.Context, cfg *TriggerConfig, rule *TriggerRule, prompt string) (string, error) {
 	return runCLI(ctx, cfg, rule, cfg.ClassifierArgs, prompt)
@@ -364,6 +497,8 @@ type Trigger struct {
 	path       string
 	store      *MessageStore
 	send       func(chatJID, text string) error
+	sendFile   func(chatJID, path string) error
+	taskRunner runnerFunc
 	runner     runnerFunc
 	classifier runnerFunc
 	logf       func(format string, args ...interface{})
@@ -387,6 +522,7 @@ func NewTrigger(path string, store *MessageStore, send func(chatJID, text string
 		send:          send,
 		runner:        RunClaude,
 		classifier:    RunClassifier,
+		taskRunner:    RunTask,
 		logf:          logf,
 		now:           time.Now,
 		sleep:         time.Sleep,
@@ -539,6 +675,10 @@ func (t *Trigger) execute(chatJID string, since time.Time, classify bool) {
 		}
 	}
 
+	if classify && t.inFollowup(cfg, chatJID, since) {
+		t.logf("Trigger: %s is answering a reply of ours, skipping the classifier", chatJID)
+		classify = false
+	}
 	if classify {
 		needed, err := t.classify(cfg, rule, since)
 		if err != nil {
@@ -565,12 +705,91 @@ func (t *Trigger) execute(chatJID string, since time.Time, classify bool) {
 		t.logf("Trigger: the primary answered in %s while this run was going, dropping its reply", chatJID)
 		return
 	}
-	text := cfg.FormatReply(reply)
-	if err := t.send(chatJID, text); err != nil {
-		t.logf("Trigger: sending the reply to %s failed: %v", chatJID, err)
+	out := ParseRunOutput(reply)
+	if !t.deliver(cfg, rule, out) {
 		return
 	}
-	t.logf("Trigger: replied in %s (%d characters)", chatJID, len(reply))
+	if out.Task == "" {
+		return
+	}
+	if rule.TaskPromptFile == "" {
+		t.logf("Trigger: the run asked for a task in %s but the rule has no task_prompt_file: %s", chatJID, out.Task)
+		return
+	}
+	t.logf("Trigger: starting a task in %s: %s", chatJID, out.Task)
+	result, err := t.runTask(cfg, rule, out.Task)
+	if err != nil {
+		t.logf("Trigger: task run for %s failed: %v", chatJID, err)
+		if cfg.TaskFailedText != "" {
+			t.send(chatJID, cfg.FormatReply(cfg.TaskFailedText))
+		}
+		return
+	}
+	taskOut := ParseRunOutput(result)
+	if taskOut.Task != "" {
+		t.logf("Trigger: a task run cannot start another task, ignoring: %s", taskOut.Task)
+	}
+	t.deliver(cfg, rule, taskOut)
+}
+
+// deliver sends a run's text and attachments to the rule's chat. It reports
+// false when the text could not be sent.
+func (t *Trigger) deliver(cfg *TriggerConfig, rule *TriggerRule, out RunOutput) bool {
+	chatJID := rule.ChatJID
+	if out.Text != "" {
+		if err := t.send(chatJID, cfg.FormatReply(out.Text)); err != nil {
+			t.logf("Trigger: sending the reply to %s failed: %v", chatJID, err)
+			return false
+		}
+		t.logf("Trigger: replied in %s (%d characters)", chatJID, len(out.Text))
+	}
+	for _, a := range out.Attachments {
+		path, err := ResolveAttachment(rule.Workdir, a, int64(cfg.MaxAttachmentMB)<<20)
+		if err != nil {
+			t.logf("Trigger: not sending %q to %s: %v", a, chatJID, err)
+			continue
+		}
+		if t.sendFile == nil {
+			t.logf("Trigger: no file sender, not sending %s", path)
+			continue
+		}
+		if err := t.sendFile(chatJID, path); err != nil {
+			t.logf("Trigger: sending %s to %s failed: %v", path, chatJID, err)
+			continue
+		}
+		t.logf("Trigger: sent %s to %s", path, chatJID)
+	}
+	return true
+}
+
+// inFollowup reports whether a reply of ours came at most followup_seconds
+// before since.
+func (t *Trigger) inFollowup(cfg *TriggerConfig, chatJID string, since time.Time) bool {
+	recent, err := t.recentMessages(chatJID, cfg.ContextMessages)
+	if err != nil {
+		return false
+	}
+	return repliedWithin(cfg, recent, since, time.Duration(cfg.FollowupSeconds)*time.Second)
+}
+
+// runTask runs the rule's task prompt for task on the stored conversation.
+func (t *Trigger) runTask(cfg *TriggerConfig, rule *TriggerRule, task string) (string, error) {
+	instructions, err := os.ReadFile(rule.TaskPromptFile)
+	if err != nil {
+		return "", fmt.Errorf("reading task prompt file: %w", err)
+	}
+	recent, err := t.recentMessages(rule.ChatJID, cfg.ContextMessages)
+	if err != nil {
+		return "", err
+	}
+	prompt := BuildTaskPrompt(cfg, rule, string(instructions), recent, task)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(cfg.TaskTimeoutSeconds)*time.Second)
+	defer cancel()
+	out, err := t.taskRunner(ctx, cfg, rule, prompt)
+	if err != nil {
+		return "", err
+	}
+	return ParseReply(cfg.StripReplyPrefix(out)), nil
 }
 
 // recentMessages returns the last n messages of the chat, oldest first.
@@ -677,7 +896,11 @@ func (t *Trigger) DryRun(chatJID, extra string) error {
 	}
 	recent = append(recent, Message{Time: now, Content: extra})
 
-	if !mentions {
+	followup := repliedWithin(cfg, recent, now, time.Duration(cfg.FollowupSeconds)*time.Second)
+	if !mentions && followup {
+		fmt.Println("Answers a reply of ours: skipping the classifier.")
+	}
+	if !mentions && !followup {
 		if rule.ClassifierPromptFile == "" {
 			fmt.Println("No keyword and no classifier_prompt_file: would not reply.")
 			return nil
@@ -704,6 +927,19 @@ func (t *Trigger) DryRun(chatJID, extra string) error {
 		fmt.Println("Would not reply (" + NoReplyMarker + ").")
 		return nil
 	}
-	fmt.Println("Would send:\n" + cfg.FormatReply(reply))
+	out := ParseRunOutput(reply)
+	if out.Text != "" {
+		fmt.Println("Would send:\n" + cfg.FormatReply(out.Text))
+	}
+	for _, a := range out.Attachments {
+		if path, err := ResolveAttachment(rule.Workdir, a, int64(cfg.MaxAttachmentMB)<<20); err != nil {
+			fmt.Printf("Would NOT attach %q: %v\n", a, err)
+		} else {
+			fmt.Printf("Would attach: %s\n", path)
+		}
+	}
+	if out.Task != "" {
+		fmt.Printf("Would start a task (not run in a dry run, it may write): %s\n", out.Task)
+	}
 	return nil
 }
