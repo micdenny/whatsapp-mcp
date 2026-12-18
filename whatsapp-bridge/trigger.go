@@ -111,6 +111,11 @@ type TriggerConfig struct {
 	TaskTimeoutSeconds   int           `json:"task_timeout_seconds"`
 	MaxAttachmentMB      int           `json:"max_attachment_mb"`
 	TaskFailedText       string        `json:"task_failed_text"`
+	AckReaction          string        `json:"ack_reaction"`
+	DoneReaction         string        `json:"done_reaction"`
+	FailedReaction       string        `json:"failed_reaction"`
+	WorkingText          string        `json:"working_text"`
+	WorkingAfterSeconds  int           `json:"working_after_seconds"`
 	TranscribeURL        string        `json:"transcribe_url"`
 	TranscribeModel      string        `json:"transcribe_model"`
 	TranscribeLanguage   string        `json:"transcribe_language"`
@@ -182,6 +187,15 @@ func ParseTriggerConfig(data []byte) (*TriggerConfig, error) {
 	setDefault(&cfg.TaskTimeoutSeconds, 900)
 	setDefault(&cfg.MaxAttachmentMB, 50)
 	setDefault(&cfg.TranscribeTimeoutSec, 300)
+	setDefault(&cfg.WorkingAfterSeconds, 30)
+	setText := func(v *string, def string) {
+		if *v == "" {
+			*v = def
+		}
+	}
+	setText(&cfg.AckReaction, "👀")
+	setText(&cfg.DoneReaction, "✅")
+	setText(&cfg.FailedReaction, "❌")
 	if cfg.ClaudePath == "" {
 		cfg.ClaudePath = "claude"
 	}
@@ -429,13 +443,20 @@ func writeTranscript(b *strings.Builder, cfg *TriggerConfig, rule *TriggerRule, 
 }
 
 // BuildPrompt joins the instructions with the recent conversation. messages are
-// in chronological order; the ones at or after since are the new ones.
-func BuildPrompt(cfg *TriggerConfig, rule *TriggerRule, instructions string, messages []Message, since time.Time) string {
+// in chronological order; the ones at or after since are the new ones. byName
+// says whether a trigger word started the run, rather than the filter or a
+// follow-up: the instructions may give a run called by name a wider scope.
+func BuildPrompt(cfg *TriggerConfig, rule *TriggerRule, instructions string, messages []Message, since time.Time, byName bool) string {
 	var b strings.Builder
 	b.WriteString(strings.TrimSpace(instructions))
 	b.WriteString("\n\n---\n\n")
 	fmt.Fprintf(&b, "WhatsApp chat between %s and %s. Your trigger words: %s.\n",
 		cfg.OwnerName, rule.ContactName, strings.Join(rule.Keywords, ", "))
+	if byName {
+		b.WriteString(calledByNameNote)
+	} else {
+		b.WriteString(notCalledByNameNote)
+	}
 	b.WriteString(mediaNote)
 	fmt.Fprintf(&b, "Messages marked with >> arrived since the one that triggered you (%s).\n\n",
 		since.Local().Format("02/01 15:04:05"))
@@ -443,6 +464,12 @@ func BuildPrompt(cfg *TriggerConfig, rule *TriggerRule, instructions string, mes
 	fmt.Fprintf(&b, "\nReply with the WhatsApp message to send to %s, or exactly %s.\n", rule.ContactName, NoReplyMarker)
 	return b.String()
 }
+
+// How the run was started, for instructions that scope a run by it.
+const (
+	calledByNameNote    = "How you were started: CALLED BY NAME (a trigger word is in the new messages).\n"
+	notCalledByNameNote = "How you were started: NOT CALLED BY NAME (the work filter, or a follow-up to one of your replies, started you).\n"
+)
 
 // mediaNote tells the run how media appear in the transcript.
 const mediaNote = "Photos and documents appear as [image <path>] or [document <path>]: open the path with the Read tool to see them. " +
@@ -580,6 +607,12 @@ type pendingBatch struct {
 	since time.Time // timestamp of the first message of the batch
 }
 
+// messageRef is the message a run reacts to: the one that started it.
+type messageRef struct {
+	id     string
+	fromMe bool
+}
+
 // Trigger watches incoming messages and runs Claude when a rule matches.
 type Trigger struct {
 	path       string
@@ -587,6 +620,7 @@ type Trigger struct {
 	send       func(chatJID, text string) error
 	sendFile   func(chatJID, path string) error
 	fetchMedia func(chatJID, messageID string) (string, error)
+	react      func(chatJID, messageID string, fromMe bool, emoji string) error
 	transcribe func(ctx context.Context, cfg *TriggerConfig, path string) (string, error)
 	taskRunner runnerFunc
 	runner     runnerFunc
@@ -602,6 +636,9 @@ type Trigger struct {
 	pending       map[string]*pendingBatch
 	keywordQueued map[string]bool
 	running       map[string]*sync.Mutex
+	// target is, per chat, the latest message that started or joined a run
+	// not yet started: the next run reacts to it.
+	target map[string]messageRef
 }
 
 // NewTrigger creates a trigger reading its configuration from path.
@@ -621,6 +658,7 @@ func NewTrigger(path string, store *MessageStore, send func(chatJID, text string
 		pending:       map[string]*pendingBatch{},
 		keywordQueued: map[string]bool{},
 		running:       map[string]*sync.Mutex{},
+		target:        map[string]messageRef{},
 	}
 }
 
@@ -752,6 +790,7 @@ func (t *Trigger) handleText(chatJID, messageID, content string, sent time.Time,
 			p.timer.Stop()
 			delete(t.pending, chatJID)
 		}
+		t.target[chatJID] = messageRef{messageID, fromMe}
 		if t.keywordQueued[chatJID] {
 			return
 		}
@@ -770,12 +809,14 @@ func (t *Trigger) handleText(chatJID, messageID, content string, sent time.Time,
 		if now.Sub(p.first) < time.Duration(cfg.MaxDebounceSeconds)*time.Second {
 			p.timer.Reset(time.Duration(cfg.DebounceSeconds) * time.Second)
 		}
+		t.target[chatJID] = messageRef{messageID, fromMe}
 		return
 	}
 	// Only the contact opens a batch: the owner does not ask himself questions.
 	if fromMe {
 		return
 	}
+	t.target[chatJID] = messageRef{messageID, fromMe}
 	p := &pendingBatch{first: now, since: sent}
 	p.timer = time.AfterFunc(time.Duration(cfg.DebounceSeconds)*time.Second, func() {
 		t.mu.Lock()
@@ -833,6 +874,11 @@ func (t *Trigger) execute(chatJID string, since time.Time, classify bool) {
 		}
 	}
 
+	byName := !classify
+	t.mu.Lock()
+	ref := t.target[chatJID]
+	delete(t.target, chatJID)
+	t.mu.Unlock()
 	if classify && t.inFollowup(cfg, chatJID, since) {
 		t.logf("Trigger: %s is answering a reply of ours, skipping the classifier", chatJID)
 		classify = false
@@ -850,13 +896,18 @@ func (t *Trigger) execute(chatJID string, since time.Time, classify bool) {
 		t.logf("Trigger: the classifier found an open question in %s, answering", chatJID)
 	}
 
-	reply, err := t.ask(cfg, rule, since)
+	t.reactTo(chatJID, ref, cfg.AckReaction)
+	stopNotice := t.workingNotice(cfg, chatJID)
+	reply, err := t.ask(cfg, rule, since, byName)
+	stopNotice()
 	if err != nil {
 		t.logf("Trigger: Claude run for %s failed: %v", chatJID, err)
+		t.reactTo(chatJID, ref, cfg.FailedReaction)
 		return
 	}
 	if reply == "" {
 		t.logf("Trigger: Claude decided the message in %s was not for it", chatJID)
+		t.reactTo(chatJID, ref, "")
 		return
 	}
 	if cfg.Role == RoleFallback && t.answeredSince(cfg, chatJID, since) {
@@ -865,29 +916,66 @@ func (t *Trigger) execute(chatJID string, since time.Time, classify bool) {
 	}
 	out := ParseRunOutput(reply)
 	if !t.deliver(cfg, rule, out) {
+		t.reactTo(chatJID, ref, cfg.FailedReaction)
 		return
 	}
 	if out.Task == "" {
+		t.reactTo(chatJID, ref, cfg.DoneReaction)
 		return
 	}
 	if rule.TaskPromptFile == "" {
 		t.logf("Trigger: the run asked for a task in %s but the rule has no task_prompt_file: %s", chatJID, out.Task)
+		t.reactTo(chatJID, ref, cfg.DoneReaction)
 		return
 	}
 	t.logf("Trigger: starting a task in %s: %s", chatJID, out.Task)
+	if out.Text == "" && cfg.WorkingText != "" {
+		t.send(chatJID, cfg.FormatReply(cfg.WorkingText))
+	}
 	result, err := t.runTask(cfg, rule, out.Task)
 	if err != nil {
 		t.logf("Trigger: task run for %s failed: %v", chatJID, err)
 		if cfg.TaskFailedText != "" {
 			t.send(chatJID, cfg.FormatReply(cfg.TaskFailedText))
 		}
+		t.reactTo(chatJID, ref, cfg.FailedReaction)
 		return
 	}
 	taskOut := ParseRunOutput(result)
 	if taskOut.Task != "" {
 		t.logf("Trigger: a task run cannot start another task, ignoring: %s", taskOut.Task)
 	}
-	t.deliver(cfg, rule, taskOut)
+	if t.deliver(cfg, rule, taskOut) {
+		t.reactTo(chatJID, ref, cfg.DoneReaction)
+	} else {
+		t.reactTo(chatJID, ref, cfg.FailedReaction)
+	}
+}
+
+// reactTo sets the reaction on the message that started a run; an empty emoji
+// removes it. A reaction replaces the account's earlier one on that message.
+func (t *Trigger) reactTo(chatJID string, ref messageRef, emoji string) {
+	if t.react == nil || ref.id == "" {
+		return
+	}
+	if err := t.react(chatJID, ref.id, ref.fromMe, emoji); err != nil {
+		t.logf("Trigger: reacting %q to %s in %s failed: %v", emoji, ref.id, chatJID, err)
+	}
+}
+
+// workingNotice sends working_text if the run is still going after
+// working_after_seconds. The returned function cancels it.
+func (t *Trigger) workingNotice(cfg *TriggerConfig, chatJID string) func() {
+	if cfg.WorkingText == "" {
+		return func() {}
+	}
+	timer := time.AfterFunc(time.Duration(cfg.WorkingAfterSeconds)*time.Second, func() {
+		t.logf("Trigger: the run in %s is taking a while, telling the chat", chatJID)
+		if err := t.send(chatJID, cfg.FormatReply(cfg.WorkingText)); err != nil {
+			t.logf("Trigger: sending the working notice to %s failed: %v", chatJID, err)
+		}
+	})
+	return func() { timer.Stop() }
 }
 
 // deliver sends a run's text and attachments to the rule's chat. It reports
@@ -1018,20 +1106,20 @@ func (t *Trigger) classifyMessages(cfg *TriggerConfig, rule *TriggerRule, messag
 }
 
 // ask builds the prompt from the stored conversation and runs Claude.
-func (t *Trigger) ask(cfg *TriggerConfig, rule *TriggerRule, since time.Time) (string, error) {
+func (t *Trigger) ask(cfg *TriggerConfig, rule *TriggerRule, since time.Time, byName bool) (string, error) {
 	recent, err := t.recentMessages(rule.ChatJID, cfg.ContextMessages)
 	if err != nil {
 		return "", err
 	}
-	return t.askMessages(cfg, rule, recent, since)
+	return t.askMessages(cfg, rule, recent, since, byName)
 }
 
-func (t *Trigger) askMessages(cfg *TriggerConfig, rule *TriggerRule, messages []Message, since time.Time) (string, error) {
+func (t *Trigger) askMessages(cfg *TriggerConfig, rule *TriggerRule, messages []Message, since time.Time, byName bool) (string, error) {
 	instructions, err := os.ReadFile(rule.PromptFile)
 	if err != nil {
 		return "", fmt.Errorf("reading prompt file: %w", err)
 	}
-	prompt := BuildPrompt(cfg, rule, string(instructions), t.withMediaPaths(rule.ChatJID, messages), since)
+	prompt := BuildPrompt(cfg, rule, string(instructions), t.withMediaPaths(rule.ChatJID, messages), since, byName)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(cfg.TimeoutSeconds)*time.Second)
 	defer cancel()
 	out, err := t.runner(ctx, cfg, rule, prompt)
@@ -1055,6 +1143,43 @@ func (t *Trigger) answeredSince(cfg *TriggerConfig, chatJID string, since time.T
 		}
 	}
 	return false
+}
+
+// RunTaskNow runs the rule's task run for chatJID on the stored conversation,
+// as a TASK line would, and prints its message and files instead of sending
+// them. Unlike a dry run it does the task: files, commits and email drafts.
+func (t *Trigger) RunTaskNow(chatJID, task string) error {
+	cfg := t.config()
+	if cfg == nil {
+		return fmt.Errorf("no usable configuration in %s", t.path)
+	}
+	rule := cfg.RuleFor(chatJID)
+	if rule == nil && chatJID == "" && len(cfg.Rules) > 0 {
+		rule = &cfg.Rules[0]
+	}
+	if rule == nil {
+		return fmt.Errorf("no rule for chat %q", chatJID)
+	}
+	if rule.TaskPromptFile == "" {
+		return fmt.Errorf("the rule for %s has no task_prompt_file", rule.ChatJID)
+	}
+	start := time.Now()
+	reply, err := t.runTask(cfg, rule, task)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Task run answered in %s\n", time.Since(start).Round(time.Second))
+	out := ParseRunOutput(reply)
+	fmt.Printf("Would send:\n%s\n", cfg.FormatReply(out.Text))
+	maxBytes := int64(cfg.MaxAttachmentMB) << 20
+	for _, a := range out.Attachments {
+		if path, err := ResolveAttachment(rule.Workdir, a, maxBytes); err != nil {
+			fmt.Printf("Would NOT attach %s: %v\n", a, err)
+		} else {
+			fmt.Printf("Would attach %s\n", path)
+		}
+	}
+	return nil
 }
 
 // DryRun runs the configured rule for chatJID as if extra had just arrived from
@@ -1104,7 +1229,7 @@ func (t *Trigger) DryRun(chatJID, extra string) error {
 	}
 
 	start := time.Now()
-	reply, err := t.askMessages(cfg, rule, recent, now)
+	reply, err := t.askMessages(cfg, rule, recent, now, mentions)
 	if err != nil {
 		return err
 	}

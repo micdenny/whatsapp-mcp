@@ -127,7 +127,7 @@ func TestBuildPromptMarksNewMessagesAndSpeakers(t *testing.T) {
 		{Time: base.Add(2 * time.Minute), Content: "Claudio quanti giorni ho?"},
 		{Time: base.Add(3 * time.Minute), MediaType: "image", Content: ""},
 	}
-	prompt := BuildPrompt(cfg, rule, "INSTRUCTIONS", messages, base.Add(2*time.Minute))
+	prompt := BuildPrompt(cfg, rule, "INSTRUCTIONS", messages, base.Add(2*time.Minute), true)
 
 	for _, want := range []string{
 		"INSTRUCTIONS",
@@ -136,11 +136,15 @@ func TestBuildPromptMarksNewMessagesAndSpeakers(t *testing.T) {
 		">> [18/12 14:02] Lisa: Claudio quanti giorni ho?",
 		">> [18/12 14:03] Lisa: [image]",
 		"Claude, Coso, Claudio, Claudiano",
+		calledByNameNote,
 		NoReplyMarker,
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("prompt lacks %q:\n%s", want, prompt)
 		}
+	}
+	if other := BuildPrompt(cfg, rule, "INSTRUCTIONS", messages, base, false); !strings.Contains(other, notCalledByNameNote) {
+		t.Errorf("a run not called by name is not told so:\n%s", other)
 	}
 }
 
@@ -244,7 +248,14 @@ type fakeTrigger struct {
 	taskPrompt  string
 	lastPrompt  string
 	files       []string
+	reactions   []string
 	dir         string
+}
+
+func (f *fakeTrigger) reacted() []string {
+	f.fmu.Lock()
+	defer f.fmu.Unlock()
+	return append([]string(nil), f.reactions...)
 }
 
 func (f *fakeTrigger) counts() (runs, classifies int, sent []string) {
@@ -322,6 +333,12 @@ func newTestTrigger(t *testing.T, role, reply, verdict string, classifier bool, 
 		f.files = append(f.files, chat+"|"+filepath.Base(path))
 		return nil
 	}
+	f.react = func(chat, id string, fromMe bool, emoji string) error {
+		f.fmu.Lock()
+		defer f.fmu.Unlock()
+		f.reactions = append(f.reactions, id+":"+emoji)
+		return nil
+	}
 	f.sleep = func(time.Duration) {}
 	return f
 }
@@ -342,6 +359,12 @@ func (f *fakeTrigger) message(t *testing.T, id, content string, at time.Time, fr
 	f.OnMessage(testChat, id, content, "", at, fromMe)
 }
 
+func (f *fakeTrigger) prompt() string {
+	f.fmu.Lock()
+	defer f.fmu.Unlock()
+	return f.lastPrompt
+}
+
 func TestKeywordAnswersAtOnce(t *testing.T) {
 	f := newTestTrigger(t, RolePrimary, "Hai 3 giorni.", "NO", true)
 	f.message(t, "a", "Claudio quanto tempo ho?", time.Now(), false)
@@ -355,6 +378,9 @@ func TestKeywordAnswersAtOnce(t *testing.T) {
 	runs, classifies, sent := f.counts()
 	if runs != 1 || classifies != 0 || len(sent) != 1 || sent[0] != testChat+"|🤖 Claude: Hai 3 giorni." {
 		t.Fatalf("runs = %d, classifies = %d, sent = %v", runs, classifies, sent)
+	}
+	if prompt := f.prompt(); !strings.Contains(prompt, calledByNameNote) {
+		t.Errorf("a run started by a keyword is not told it was called by name:\n%s", prompt)
 	}
 }
 
@@ -402,6 +428,9 @@ func TestBatchWaitsForSilenceThenAsksTheClassifier(t *testing.T) {
 	runs, classifies, sent := f.counts()
 	if classifies != 1 || runs != 1 || len(sent) != 1 {
 		t.Fatalf("runs = %d, classifies = %d, sent = %v; want one classifier call, one run, one reply", runs, classifies, sent)
+	}
+	if prompt := f.prompt(); !strings.Contains(prompt, notCalledByNameNote) {
+		t.Errorf("a run started by the filter is told it was called by name:\n%s", prompt)
 	}
 }
 
@@ -687,5 +716,80 @@ func TestPhotosReachTheRunAsReadablePaths(t *testing.T) {
 		if !strings.Contains(f.lastPrompt, want) {
 			t.Errorf("prompt lacks %q:\n%s", want, f.lastPrompt)
 		}
+	}
+}
+
+func TestAReplyIsAcknowledgedThenMarkedDone(t *testing.T) {
+	f := newTestTrigger(t, RolePrimary, "Hai 3 giorni.", "NO", false)
+	f.message(t, "a", "Claudio quanto tempo ho?", time.Now(), false)
+	time.Sleep(300 * time.Millisecond)
+	if got := strings.Join(f.reacted(), " "); got != "a:👀 a:✅" {
+		t.Fatalf("reactions = %q, want the eyes then the check mark on the message", got)
+	}
+}
+
+func TestNoReplyTakesTheReactionBack(t *testing.T) {
+	f := newTestTrigger(t, RolePrimary, "NO_REPLY", "NO", false)
+	f.message(t, "a", "c'è Claudio il collega", time.Now(), false)
+	time.Sleep(300 * time.Millisecond)
+	if got := strings.Join(f.reacted(), " "); got != "a:👀 a:" {
+		t.Fatalf("reactions = %q, want the eyes then none", got)
+	}
+}
+
+func TestTheClassifierSayingNoLeavesNoReaction(t *testing.T) {
+	f := newTestTrigger(t, RolePrimary, "x", "NO", true)
+	f.message(t, "a", "domani piove", time.Now(), false)
+	time.Sleep(1500 * time.Millisecond)
+	if got := f.reacted(); len(got) != 0 {
+		t.Fatalf("reactions = %v, want none", got)
+	}
+}
+
+func TestTheBatchReactsToItsLatestMessage(t *testing.T) {
+	f := newTestTrigger(t, RolePrimary, "Decide il dirigente.", "YES", true)
+	now := time.Now()
+	f.message(t, "a", "Se lunedì manda dal 21 al 24", now, false)
+	f.message(t, "b", "chi decide questo?", now, false)
+	time.Sleep(1500 * time.Millisecond)
+	if got := strings.Join(f.reacted(), " "); got != "b:👀 b:✅" {
+		t.Fatalf("reactions = %q, want them on the batch's latest message", got)
+	}
+}
+
+func TestALongRunSendsTheWorkingNotice(t *testing.T) {
+	f := newTestTrigger(t, RolePrimary, "Fatto.", "NO", false)
+	path := filepath.Join(f.dir, "store", "triggers.json")
+	cfg, _ := os.ReadFile(path)
+	cfg = []byte(strings.Replace(string(cfg), `{"role"`, `{"working_text":"ci sto lavorando","working_after_seconds":1,"role"`, 1))
+	os.WriteFile(path, cfg, 0644)
+	future := time.Now().Add(time.Second)
+	os.Chtimes(path, future, future)
+
+	f.runGate = make(chan struct{})
+	f.message(t, "a", "Claudio fammi la domanda", time.Now(), false)
+	<-f.runsStarted
+	time.Sleep(1300 * time.Millisecond)
+	f.runGate <- struct{}{}
+	time.Sleep(200 * time.Millisecond)
+	_, _, sent := f.counts()
+	if len(sent) != 2 || sent[0] != testChat+"|🤖 Claude: ci sto lavorando" || sent[1] != testChat+"|🤖 Claude: Fatto." {
+		t.Fatalf("sent = %v, want the working notice and then the reply", sent)
+	}
+}
+
+func TestAQuickRunSendsNoWorkingNotice(t *testing.T) {
+	f := newTestTrigger(t, RolePrimary, "Fatto.", "NO", false)
+	path := filepath.Join(f.dir, "store", "triggers.json")
+	cfg, _ := os.ReadFile(path)
+	cfg = []byte(strings.Replace(string(cfg), `{"role"`, `{"working_text":"ci sto lavorando","working_after_seconds":1,"role"`, 1))
+	os.WriteFile(path, cfg, 0644)
+	future := time.Now().Add(time.Second)
+	os.Chtimes(path, future, future)
+
+	f.message(t, "a", "Claudio fammi la domanda", time.Now(), false)
+	time.Sleep(1300 * time.Millisecond)
+	if _, _, sent := f.counts(); len(sent) != 1 {
+		t.Fatalf("sent = %v, want only the reply", sent)
 	}
 }

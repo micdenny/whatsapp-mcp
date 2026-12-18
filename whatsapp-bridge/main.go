@@ -487,6 +487,32 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 // this the sending bridge would never see its own message: the trigger would
 // miss its earlier replies in the conversation it reads and when it checks
 // whether a chat was already answered.
+// reactToMessage sets this account's reaction on a message; an empty emoji
+// removes it. In a group the sender is rebuilt from the stored user part, on
+// the phone-number server.
+func reactToMessage(client *whatsmeow.Client, messageStore *MessageStore, chatJID, messageID string, fromMe bool, emoji string) error {
+	if !client.IsConnected() {
+		return errors.New("not connected to WhatsApp")
+	}
+	chat, err := types.ParseJID(chatJID)
+	if err != nil {
+		return fmt.Errorf("parsing JID: %w", err)
+	}
+	sender := types.EmptyJID
+	if !fromMe {
+		sender = chat
+		if chat.Server == types.GroupServer {
+			var user string
+			if err := messageStore.db.QueryRow("SELECT sender FROM messages WHERE id = ? AND chat_jid = ?", messageID, chatJID).Scan(&user); err != nil {
+				return fmt.Errorf("finding the sender: %w", err)
+			}
+			sender = types.NewJID(user, types.DefaultUserServer)
+		}
+	}
+	_, err = client.SendMessage(context.Background(), chat, client.BuildReaction(chat, sender, messageID, emoji))
+	return err
+}
+
 func sendTextAndStore(client *whatsmeow.Client, messageStore *MessageStore, chatJID, text string) error {
 	if !client.IsConnected() {
 		return errors.New("not connected to WhatsApp")
@@ -1146,6 +1172,9 @@ func main() {
 		_, _, _, path, err := downloadMedia(client, messageStore, messageID, chatJID)
 		return path, err
 	}
+	trigger.react = func(chatJID, messageID string, fromMe bool, emoji string) error {
+		return reactToMessage(client, messageStore, chatJID, messageID, fromMe, emoji)
+	}
 	trigger.sendFile = func(chatJID, path string) error {
 		if ok, result := sendWhatsAppMessage(client, chatJID, "", path); !ok {
 			return errors.New(result)
@@ -1163,6 +1192,21 @@ func main() {
 		}
 		if err := trigger.DryRun(chatJID, os.Args[2]); err != nil {
 			logger.Errorf("Trigger dry run failed: %v", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	// whatsapp-bridge.exe --trigger-task "<task>" [chat JID] does the task a
+	// TASK line would start and prints the message and files it would send,
+	// without connecting to WhatsApp or sending anything.
+	if len(os.Args) > 2 && os.Args[1] == "--trigger-task" {
+		chatJID := ""
+		if len(os.Args) > 3 {
+			chatJID = os.Args[3]
+		}
+		if err := trigger.RunTaskNow(chatJID, os.Args[2]); err != nil {
+			logger.Errorf("Trigger task run failed: %v", err)
 			os.Exit(1)
 		}
 		return
