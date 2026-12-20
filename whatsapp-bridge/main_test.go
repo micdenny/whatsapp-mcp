@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
 	"go.mau.fi/whatsmeow/proto/waCommon"
 	"google.golang.org/protobuf/proto"
@@ -559,6 +560,72 @@ func TestMediaFileName(t *testing.T) {
 				t.Errorf("mediaFileName() = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestMediaTypeForPath(t *testing.T) {
+	tests := []struct {
+		name     string
+		path     string
+		wantType whatsmeow.MediaType
+		wantMime string
+	}{
+		{"pdf on a Windows path", `C:\s\lavoro-lisa\documenti\variazione-orario\2026-12-20 Variazione orario 23.12.2026.pdf`, whatsmeow.MediaDocument, "application/pdf"},
+		{"upper-case extension", "/tmp/MODULO.PDF", whatsmeow.MediaDocument, "application/pdf"},
+		{"docx", "lettera.docx", whatsmeow.MediaDocument, "application/vnd.openxmlformats-officedocument.wordprocessingml.document"},
+		{"xlsx", "consumo.xlsx", whatsmeow.MediaDocument, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"},
+		{"unknown extension", "archivio.xyz", whatsmeow.MediaDocument, "application/octet-stream"},
+		{"no extension", "LEGGIMI", whatsmeow.MediaDocument, "application/octet-stream"},
+		{"dot only in a folder name", `C:\s\v1.2\LEGGIMI`, whatsmeow.MediaDocument, "application/octet-stream"},
+		{"jpeg image", `C:\foto\scontrino.JPG`, whatsmeow.MediaImage, "image/jpeg"},
+		{"voice note", "nota.ogg", whatsmeow.MediaAudio, "audio/ogg; codecs=opus"},
+		{"video", "partita.mov", whatsmeow.MediaVideo, "video/quicktime"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gotType, gotMime := mediaTypeForPath(tt.path)
+			if gotType != tt.wantType || gotMime != tt.wantMime {
+				t.Errorf("mediaTypeForPath(%q) = %q, %q; want %q, %q", tt.path, gotType, gotMime, tt.wantType, tt.wantMime)
+			}
+		})
+	}
+}
+
+func TestDocumentMessageCarriesTheFileName(t *testing.T) {
+	// A PDF sent from Windows reached an iPhone as "Untitled", type "data":
+	// the title held the whole backslash path, FileName was missing and the
+	// MIME type was application/octet-stream.
+	const path = `C:\s\lavoro-lisa\documenti\variazione-orario\2026-12-20 Variazione orario 23.12.2026.pdf`
+	const want = "2026-12-20 Variazione orario 23.12.2026.pdf"
+
+	_, mimeType := mediaTypeForPath(path)
+	doc := documentMessage(path, "", mimeType, whatsmeow.UploadResponse{FileLength: 353000})
+
+	if got := doc.GetFileName(); got != want {
+		t.Errorf("FileName = %q, want %q", got, want)
+	}
+	if got := doc.GetTitle(); got != want {
+		t.Errorf("Title = %q, want %q", got, want)
+	}
+	if got := doc.GetMimetype(); got != "application/pdf" {
+		t.Errorf("Mimetype = %q, want application/pdf", got)
+	}
+}
+
+func TestOutgoingFileName(t *testing.T) {
+	tests := []struct {
+		in, want string
+	}{
+		{`C:\s\lavoro-lisa\documenti\modulo.pdf`, "modulo.pdf"},
+		{"/home/michael/modulo.pdf", "modulo.pdf"},
+		{`C:/s/mixed\path/modulo.pdf`, "modulo.pdf"},
+		{"modulo.pdf", "modulo.pdf"},
+	}
+	for _, tt := range tests {
+		if got := outgoingFileName(tt.in); got != tt.want {
+			t.Errorf("outgoingFileName(%q) = %q, want %q", tt.in, got, tt.want)
+		}
 	}
 }
 

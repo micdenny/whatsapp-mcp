@@ -334,6 +334,100 @@ type SendMessageRequest struct {
 	MediaPath string `json:"media_path,omitempty"`
 }
 
+// documentMimeTypes maps the extensions of files sent as documents to their
+// MIME type. The recipient's phone relies on it to pick an app: a PDF sent as
+// application/octet-stream shows up on an iPhone as generic "data" and will
+// not open.
+var documentMimeTypes = map[string]string{
+	"pdf":  "application/pdf",
+	"doc":  "application/msword",
+	"docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+	"xls":  "application/vnd.ms-excel",
+	"xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+	"ppt":  "application/vnd.ms-powerpoint",
+	"pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+	"odt":  "application/vnd.oasis.opendocument.text",
+	"ods":  "application/vnd.oasis.opendocument.spreadsheet",
+	"rtf":  "application/rtf",
+	"txt":  "text/plain",
+	"md":   "text/markdown",
+	"csv":  "text/csv",
+	"html": "text/html",
+	"htm":  "text/html",
+	"json": "application/json",
+	"xml":  "application/xml",
+	"zip":  "application/zip",
+	"7z":   "application/x-7z-compressed",
+	"rar":  "application/vnd.rar",
+	"ics":  "text/calendar",
+	"vcf":  "text/vcard",
+	"heic": "image/heic",
+	"bmp":  "image/bmp",
+	"tif":  "image/tiff",
+	"tiff": "image/tiff",
+	"mp3":  "audio/mpeg",
+	"m4a":  "audio/mp4",
+	"wav":  "audio/wav",
+	"p7m":  "application/pkcs7-mime",
+}
+
+// mediaTypeForPath picks the WhatsApp media type and the MIME type of a file
+// to send, from its extension. Anything that is not a supported image, voice
+// note or video goes out as a document.
+func mediaTypeForPath(path string) (whatsmeow.MediaType, string) {
+	ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(outgoingFileName(path))), ".")
+
+	switch ext {
+	case "jpg", "jpeg":
+		return whatsmeow.MediaImage, "image/jpeg"
+	case "png":
+		return whatsmeow.MediaImage, "image/png"
+	case "gif":
+		return whatsmeow.MediaImage, "image/gif"
+	case "webp":
+		return whatsmeow.MediaImage, "image/webp"
+	case "ogg":
+		return whatsmeow.MediaAudio, "audio/ogg; codecs=opus"
+	case "mp4":
+		return whatsmeow.MediaVideo, "video/mp4"
+	case "avi":
+		return whatsmeow.MediaVideo, "video/avi"
+	case "mov":
+		return whatsmeow.MediaVideo, "video/quicktime"
+	}
+
+	if mimeType, ok := documentMimeTypes[ext]; ok {
+		return whatsmeow.MediaDocument, mimeType
+	}
+	return whatsmeow.MediaDocument, "application/octet-stream"
+}
+
+// outgoingFileName is the name the recipient sees for a file sent as a
+// document. Both separators are handled, so a Windows path does not end up
+// whole in the title.
+func outgoingFileName(path string) string {
+	return filepath.Base(strings.ReplaceAll(path, `\`, "/"))
+}
+
+// documentMessage builds the message for a file sent as a document. FileName
+// is what the recipient's phone shows and saves the file as: without it an
+// iPhone labels the document "Untitled".
+func documentMessage(mediaPath, caption, mimeType string, resp whatsmeow.UploadResponse) *waProto.DocumentMessage {
+	fileName := outgoingFileName(mediaPath)
+	return &waProto.DocumentMessage{
+		Title:         proto.String(fileName),
+		FileName:      proto.String(fileName),
+		Caption:       proto.String(caption),
+		Mimetype:      proto.String(mimeType),
+		URL:           &resp.URL,
+		DirectPath:    &resp.DirectPath,
+		MediaKey:      resp.MediaKey,
+		FileEncSHA256: resp.FileEncSHA256,
+		FileSHA256:    resp.FileSHA256,
+		FileLength:    &resp.FileLength,
+	}
+}
+
 // Function to send a WhatsApp message
 func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string) (bool, string) {
 	if !client.IsConnected() {
@@ -372,47 +466,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		}
 
 		// Determine media type and mime type based on file extension
-		fileExt := strings.ToLower(mediaPath[strings.LastIndex(mediaPath, ".")+1:])
-		var mediaType whatsmeow.MediaType
-		var mimeType string
-
-		// Handle different media types
-		switch fileExt {
-		// Image types
-		case "jpg", "jpeg":
-			mediaType = whatsmeow.MediaImage
-			mimeType = "image/jpeg"
-		case "png":
-			mediaType = whatsmeow.MediaImage
-			mimeType = "image/png"
-		case "gif":
-			mediaType = whatsmeow.MediaImage
-			mimeType = "image/gif"
-		case "webp":
-			mediaType = whatsmeow.MediaImage
-			mimeType = "image/webp"
-
-		// Audio types
-		case "ogg":
-			mediaType = whatsmeow.MediaAudio
-			mimeType = "audio/ogg; codecs=opus"
-
-		// Video types
-		case "mp4":
-			mediaType = whatsmeow.MediaVideo
-			mimeType = "video/mp4"
-		case "avi":
-			mediaType = whatsmeow.MediaVideo
-			mimeType = "video/avi"
-		case "mov":
-			mediaType = whatsmeow.MediaVideo
-			mimeType = "video/quicktime"
-
-		// Document types (for any other file type)
-		default:
-			mediaType = whatsmeow.MediaDocument
-			mimeType = "application/octet-stream"
-		}
+		mediaType, mimeType := mediaTypeForPath(mediaPath)
 
 		// Upload media to WhatsApp servers
 		resp, err := client.Upload(context.Background(), mediaData, mediaType)
@@ -477,17 +531,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 				FileLength:    &resp.FileLength,
 			}
 		case whatsmeow.MediaDocument:
-			msg.DocumentMessage = &waProto.DocumentMessage{
-				Title:         proto.String(mediaPath[strings.LastIndex(mediaPath, "/")+1:]),
-				Caption:       proto.String(message),
-				Mimetype:      proto.String(mimeType),
-				URL:           &resp.URL,
-				DirectPath:    &resp.DirectPath,
-				MediaKey:      resp.MediaKey,
-				FileEncSHA256: resp.FileEncSHA256,
-				FileSHA256:    resp.FileSHA256,
-				FileLength:    &resp.FileLength,
-			}
+			msg.DocumentMessage = documentMessage(mediaPath, message, mimeType, resp)
 		}
 	} else {
 		msg.Conversation = proto.String(message)
