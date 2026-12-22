@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -385,7 +386,7 @@ func TestKeywordAnswersAtOnce(t *testing.T) {
 	}
 }
 
-func TestKeywordsDuringARunQueueOneMoreRun(t *testing.T) {
+func TestEachKeywordDuringARunGetsItsOwnRun(t *testing.T) {
 	f := newTestTrigger(t, RolePrimary, "ok", "NO", false)
 	f.runGate = make(chan struct{})
 	now := time.Now()
@@ -397,10 +398,12 @@ func TestKeywordsDuringARunQueueOneMoreRun(t *testing.T) {
 	f.runGate <- struct{}{}
 	<-f.runsStarted
 	f.runGate <- struct{}{}
+	<-f.runsStarted
+	f.runGate <- struct{}{}
 
 	time.Sleep(200 * time.Millisecond)
-	if runs, _, sent := f.counts(); runs != 2 || len(sent) != 2 {
-		t.Fatalf("runs = %d, sent = %v; want the first run and one more for the keywords that came during it", runs, sent)
+	if runs, _, sent := f.counts(); runs != 3 || len(sent) != 3 {
+		t.Fatalf("runs = %d, sent = %v; want one run for each message", runs, sent)
 	}
 }
 
@@ -502,7 +505,8 @@ func TestTriggerFallbackAnswersWhenThePrimaryIsSilent(t *testing.T) {
 
 func TestFallbackSeesItsOwnEarlierReply(t *testing.T) {
 	// 18/12 15:27: a fallback answered twice because the reply it had sent
-	// itself was never stored on its own device. The send now stores it.
+	// itself was never stored on its own device. The send now stores it, and
+	// the second run, which decides, finds it in the conversation.
 	f := newTestTrigger(t, RoleFallback, "risposta", "YES", false)
 	f.runGate = make(chan struct{}, 2)
 	now := time.Now()
@@ -510,10 +514,35 @@ func TestFallbackSeesItsOwnEarlierReply(t *testing.T) {
 	<-f.runsStarted
 	f.message(t, "b", "adesso sto collegando Claudio", now.Add(-time.Second), true)
 	f.runGate <- struct{}{}
+	<-f.runsStarted
+	f.fmu.Lock()
+	f.reply = NoReplyMarker
+	f.fmu.Unlock()
+	f.runGate <- struct{}{}
 
 	time.Sleep(300 * time.Millisecond)
-	if runs, _, sent := f.counts(); runs != 1 || len(sent) != 1 {
-		t.Fatalf("runs = %d, sent = %v; the second run must see the first reply and stay quiet", runs, sent)
+	runs, _, sent := f.counts()
+	if runs != 2 || len(sent) != 1 {
+		t.Fatalf("runs = %d, sent = %v; want the second message judged by a run of its own", runs, sent)
+	}
+	if p := f.prompt(); !strings.Contains(p, "Claude (you): risposta") || !strings.Contains(p, ">> ") || !strings.Contains(p, AlreadyDoneMarker) {
+		t.Errorf("the second run does not see the first reply:\n%s", p)
+	}
+}
+
+func TestAFallbackLeavesAQueuedMessageToAPrimaryThatIsAlive(t *testing.T) {
+	f := newTestTrigger(t, RoleFallback, "risposta doppia", "YES", false)
+	gate := make(chan struct{})
+	f.sleep = func(time.Duration) { <-gate }
+	now := time.Now()
+	f.message(t, "a", "Claudio uno", now.Add(-2*time.Second), false)
+	f.message(t, "b", "Claudio due", now.Add(-time.Second), false)
+	f.stored(t, "r", "🤖 Claude: risposta", now, true)
+	gate <- struct{}{}
+	gate <- struct{}{} // the second message waits the whole delay too
+	time.Sleep(200 * time.Millisecond)
+	if runs, _, sent := f.counts(); runs != 0 || len(sent) != 0 {
+		t.Fatalf("runs = %d, sent = %v; want nothing", runs, sent)
 	}
 }
 
@@ -541,6 +570,9 @@ func TestParseRunOutput(t *testing.T) {
 	}
 	if out.Task != "congedo Emily 07/01" {
 		t.Errorf("task = %q", out.Task)
+	}
+	if out := ParseRunOutput("TASK: uno\nTASK: due"); out.Task != "uno; then: due" {
+		t.Errorf("two task lines = %q, want both kept", out.Task)
 	}
 	if out := ParseRunOutput("Ti spiego il TASK: no, questa riga è testo"); out.Task != "" || out.Text == "" {
 		t.Errorf("a directive word inside a line must stay text: %+v", out)
@@ -876,7 +908,7 @@ func (f *fakeTrigger) waitReactions(t *testing.T, want ...string) {
 	}
 }
 
-func TestAMessageDuringARunShowsItIsWaiting(t *testing.T) {
+func TestOnlyTheMessageBeingHandledShowsProgress(t *testing.T) {
 	f := newTestTrigger(t, RolePrimary, "ok", "NO", false)
 	f.runGate = make(chan struct{})
 	now := time.Now()
@@ -886,20 +918,174 @@ func TestAMessageDuringARunShowsItIsWaiting(t *testing.T) {
 	f.message(t, "b", "Claudio e per la 104?", now, false)
 	f.waitReactions(t, "a:👀", "b:⏳") // at once, while the first run is still going
 	f.message(t, "c", "Claudio rispondi", now, true)
-	f.message(t, "d", "a che ora torni?", now, false) // not for us
 	f.waitReactions(t, "a:👀", "b:⏳", "c:⏳")
+
 	f.runGate <- struct{}{}
 	<-f.runsStarted
-	f.waitReactions(t, "a:👀", "b:⏳", "c:⏳", "a:✅", "b:👀 c:👀")
+	f.waitReactions(t, "a:👀", "b:⏳", "c:⏳", "a:✅", "b:👀")
 	f.runGate <- struct{}{}
-	f.waitReactions(t, "a:👀", "b:⏳", "c:⏳", "a:✅", "b:👀 c:👀", "b:✅ c:✅")
+	<-f.runsStarted
+	f.waitReactions(t, "a:👀", "b:⏳", "c:⏳", "a:✅", "b:👀", "b:✅", "c:👀")
+	if p := f.prompt(); !strings.Contains(p, ">> ["+now.Format("02/01 15:04")+"] Lisa: Claudio e per la 104?") ||
+		!strings.Contains(p, "++ ["+now.Format("02/01 15:04")+"] Michael: Claudio rispondi") ||
+		!strings.Contains(p, "   ["+now.Format("02/01 15:04")+"] Lisa: Claudio quanto tempo ho?") ||
+		!strings.Contains(p, queuedNote) {
+		t.Errorf("the run is not told which message is its own and which waits:\n%s", p)
+	}
+	f.runGate <- struct{}{}
+	f.waitReactions(t, "a:👀", "b:⏳", "c:⏳", "a:✅", "b:👀", "b:✅", "c:👀", "c:✅")
 
 	// Nothing is left over: the next message is taken on at once.
 	time.Sleep(50 * time.Millisecond)
 	f.message(t, "e", "Claudio ci sei?", time.Now(), false)
 	<-f.runsStarted
 	f.runGate <- struct{}{}
-	f.waitReactions(t, "a:👀", "b:⏳", "c:⏳", "a:✅", "b:👀 c:👀", "b:✅ c:✅", "e:👀", "e:✅")
+	f.waitReactions(t, "a:👀", "b:⏳", "c:⏳", "a:✅", "b:👀", "b:✅", "c:👀", "c:✅", "e:👀", "e:✅")
+	if p := f.prompt(); strings.Contains(p, queuedNote) || strings.Contains(p, AlreadyDoneMarker) {
+		t.Errorf("a run with no queue is told about one:\n%s", p)
+	}
+}
+
+// withTasks gives the rule a task prompt; each task waits for a value from gate.
+func (f *fakeTrigger) withTasks(t *testing.T) (started chan string, gate chan struct{}) {
+	t.Helper()
+	path := filepath.Join(f.dir, "store", "triggers.json")
+	cfg, _ := os.ReadFile(path)
+	prompt := filepath.ToSlash(filepath.Join(f.dir, "prompt.md"))
+	os.WriteFile(path, []byte(strings.Replace(string(cfg), `"prompt_file"`, `"task_prompt_file":"`+prompt+`","task_args":["-p"],"prompt_file"`, 1)), 0644)
+	started, gate = make(chan string), make(chan struct{})
+	f.taskRunner = func(_ context.Context, _ *TriggerConfig, _ *TriggerRule, prompt string) (string, error) {
+		started <- prompt
+		<-gate
+		return "Fatto", nil
+	}
+	return started, gate
+}
+
+func TestTwoTasksAskedDuringARunAreBothDone(t *testing.T) {
+	f := newTestTrigger(t, RolePrimary, "", "NO", false)
+	started, gate := f.withTasks(t)
+	f.runner = func(_ context.Context, _ *TriggerConfig, _ *TriggerRule, prompt string) (string, error) {
+		for _, line := range strings.Split(prompt, "\n") {
+			if strings.HasPrefix(line, ">> ") {
+				return "Ok\nTASK: " + line[strings.LastIndex(line, " ")+1:], nil
+			}
+		}
+		return NoReplyMarker, nil
+	}
+	now := time.Now()
+	f.message(t, "a", "Claudio prepara uno", now, false)
+	first := <-started
+	f.message(t, "b", "Claudio prepara due", now, false)
+	f.message(t, "c", "Claudio prepara tre", now, false)
+	gate <- struct{}{}
+	second := <-started
+	gate <- struct{}{}
+	third := <-started
+	gate <- struct{}{}
+	for i, p := range []string{first, second, third} {
+		if want := "agreed it: " + []string{"uno", "due", "tre"}[i] + "\n"; !strings.Contains(p, want) {
+			t.Errorf("task %d lacks %q:\n%s", i, want, p)
+		}
+	}
+	if !strings.Contains(second, "++ ["+now.Format("02/01 15:04")+"] Lisa: Claudio prepara tre") || strings.Contains(third, "++ [") {
+		t.Errorf("the task run is not told what waits in the queue:\n%s\n---\n%s", second, third)
+	}
+	f.waitReactions(t, "a:👀", "b:⏳ c:⏳", "a:✅", "b:👀", "b:✅", "c:👀", "c:✅")
+}
+
+func TestARequestSplitOverSeveralMessagesIsOneTurn(t *testing.T) {
+	f := newTestTrigger(t, RolePrimary, "ok", "NO", false)
+	f.runGate = make(chan struct{})
+	now := time.Now()
+	f.message(t, "a", "Claudio uno", now, false)
+	<-f.runsStarted
+	f.message(t, "b", "Claudio prepara il congedo", now, false)
+	f.message(t, "m", "io esco", now, true) // the owner's, in between
+	f.message(t, "c", "per Emily", now.Add(time.Second), false)
+	f.message(t, "d", "dal 7 al 9", now.Add(2*time.Second), false)
+	f.runGate <- struct{}{}
+	<-f.runsStarted
+	f.runGate <- struct{}{}
+	f.waitReactions(t, "a:👀", "b:⏳", "a:✅", "b:👀", "b:✅")
+	p := f.prompt()
+	for _, want := range []string{"Lisa: Claudio prepara il congedo", "Lisa: per Emily", "Lisa: dal 7 al 9"} {
+		if i := strings.Index(p, want); i < 0 || !strings.HasPrefix(p[strings.LastIndex(p[:i], "\n")+1:], ">> ") {
+			t.Errorf("%q is not marked as part of the turn:\n%s", want, p)
+		}
+	}
+	time.Sleep(1300 * time.Millisecond)
+	if runs, _, _ := f.counts(); runs != 2 {
+		t.Fatalf("runs = %d, want no run of their own for the pieces", runs)
+	}
+}
+
+func TestAnAnswerToOurQuestionDoesNotJoinTheQueuedRequest(t *testing.T) {
+	f := newTestTrigger(t, RolePrimary, "Per Emily dal 7 al 9?\nTASK: x", "NO", false)
+	started, gate := f.withTasks(t)
+	f.message(t, "a", "Claudio prepara il congedo", time.Now(), false)
+	<-started
+	base := time.Now()
+	f.message(t, "b", "Claudio che tempo fa?", base, false)
+	f.stored(t, "r0", "🤖 Claude: Per Emily?", base.Add(10*time.Millisecond), true)
+	f.message(t, "c", "sì", base.Add(20*time.Millisecond), false)
+	f.waitReactions(t, "a:👀", "b:⏳ c:⏳") // two turns
+	time.Sleep(1200 * time.Millisecond)
+	f.fmu.Lock()
+	f.reply = "ok"
+	f.fmu.Unlock()
+	gate <- struct{}{}
+	f.waitReactions(t, "a:👀", "b:⏳ c:⏳", "a:✅", "b:👀", "b:✅", "c:👀", "c:✅")
+}
+
+func TestAKeywordDoesNotSwallowAWaitingAnswer(t *testing.T) {
+	f := newTestTrigger(t, RolePrimary, "ok", "NO", false)
+	now := time.Now()
+	f.stored(t, "r", "🤖 Claude: Confermi?", now.Add(-time.Minute), true)
+	f.message(t, "a", "sì confermo", now, false)
+	f.message(t, "b", "Claudio e poi che tempo fa?", now, false)
+	f.waitReactions(t, "b:⏳ a:👀 a:✅", "b:👀", "b:✅")
+	if runs, _, sent := f.counts(); runs != 2 || len(sent) != 2 {
+		t.Fatalf("runs = %d, sent = %v; want the answer and the new request handled apart", runs, sent)
+	}
+}
+
+func TestAWaitingMessageAlreadyCoveredIsMarkedDoneWithoutText(t *testing.T) {
+	f := newTestTrigger(t, RolePrimary, "ok", "NO", false)
+	f.runGate = make(chan struct{})
+	now := time.Now()
+	f.message(t, "a", "Claudio uno", now, false)
+	<-f.runsStarted
+	f.message(t, "b", "Claudio allora?", now, false)
+	f.runGate <- struct{}{}
+	<-f.runsStarted
+	f.fmu.Lock()
+	f.reply = "`ALREADY_DONE`"
+	f.fmu.Unlock()
+	f.runGate <- struct{}{}
+	f.waitReactions(t, "a:👀", "b:⏳", "a:✅", "b:👀", "b:✅")
+	if _, _, sent := f.counts(); len(sent) != 1 {
+		t.Fatalf("sent = %v, want only the first answer", sent)
+	}
+}
+
+func TestATurnFindsItsMessageBehindALongConversation(t *testing.T) {
+	f := newTestTrigger(t, RolePrimary, "ok", "NO", false)
+	f.runGate = make(chan struct{})
+	now := time.Now()
+	f.message(t, "a", "Claudio uno", now, false)
+	<-f.runsStarted
+	f.message(t, "b", "Claudio la domanda nascosta", now.Add(time.Second), false)
+	for i := 0; i < 45; i++ {
+		f.stored(t, "x"+strconv.Itoa(i), "chiacchiere", now.Add(time.Duration(i+2)*time.Second), true)
+	}
+	f.runGate <- struct{}{}
+	<-f.runsStarted
+	f.runGate <- struct{}{}
+	f.waitReactions(t, "a:👀", "b:⏳", "a:✅", "b:👀", "b:✅")
+	if p := f.prompt(); !strings.Contains(p, "Lisa: Claudio la domanda nascosta") {
+		t.Errorf("the turn's own message is missing from the prompt:\n%s", p)
+	}
 }
 
 func TestAWaitingMessageNotForUsLosesTheHourglass(t *testing.T) {
@@ -934,16 +1120,7 @@ func TestTurningTheTriggerOffTakesTheHourglassBack(t *testing.T) {
 
 func TestAFollowUpDuringATaskShowsItIsWaiting(t *testing.T) {
 	f := newTestTrigger(t, RolePrimary, "Ok, la preparo\nTASK: domanda", "NO", false)
-	path := filepath.Join(f.dir, "store", "triggers.json")
-	cfg, _ := os.ReadFile(path)
-	prompt := filepath.ToSlash(filepath.Join(f.dir, "prompt.md"))
-	os.WriteFile(path, []byte(strings.Replace(string(cfg), `"prompt_file"`, `"task_prompt_file":"`+prompt+`","task_args":["-p"],"prompt_file"`, 1)), 0644)
-	taskGate, taskStarted := make(chan struct{}), make(chan struct{})
-	f.taskRunner = func(context.Context, *TriggerConfig, *TriggerRule, string) (string, error) {
-		taskStarted <- struct{}{}
-		<-taskGate
-		return "Fatto", nil
-	}
+	taskStarted, taskGate := f.withTasks(t)
 	f.message(t, "a", "Claudio prepara la domanda", time.Now(), false)
 	<-taskStarted
 	time.Sleep(20 * time.Millisecond)

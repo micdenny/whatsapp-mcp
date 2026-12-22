@@ -9,7 +9,8 @@ package main
 // edited without restarting the bridge.
 //
 // Two ways start a run:
-//   - A message naming one of the rule's keywords starts it at once.
+//   - A message naming one of the rule's keywords starts it at once, or gets
+//     its own place in the queue when the chat already has a run going.
 //   - Any other message from the contact opens a batch. Once the chat has been
 //     silent for debounce_seconds, a small model (the classifier) reads the
 //     batch with its context and says whether an open question is still waiting
@@ -69,6 +70,10 @@ const triggerConfigPath = "store/triggers.json"
 
 // NoReplyMarker is what the Claude run prints when the message was not meant for it.
 const NoReplyMarker = "NO_REPLY"
+
+// AlreadyDoneMarker is what the Claude run prints when its message waited in
+// the queue and an earlier run already did all it asks.
+const AlreadyDoneMarker = "ALREADY_DONE"
 
 // ClassifierYes is the classifier's verdict when the batch needs an answer. It
 // may reason first: the verdict is its last line, as "VERDICT: YES" or "YES".
@@ -307,6 +312,11 @@ func ParseReply(output string) string {
 	return text
 }
 
+// isAlreadyDone reports whether a run's reply is only AlreadyDoneMarker.
+func isAlreadyDone(reply string) bool {
+	return strings.EqualFold(strings.Trim(reply, "`*_. \t\r\n"), AlreadyDoneMarker)
+}
+
 // ParseVerdict reports whether the classifier said the batch needs an answer.
 // It reads the last non-empty line, ignoring markdown around it ("**YES**",
 // "`VERDICT: YES`") and the VERDICT: label; anything but a clear YES is a no.
@@ -345,6 +355,11 @@ func ParseRunOutput(reply string) RunOutput {
 			}
 		case strings.HasPrefix(upper, taskDirective):
 			if task := strings.Trim(trimmed[len(taskDirective):], " \t*`"); task != "" {
+				// Several lines are one task with several parts: only one task
+				// run follows a reply.
+				if out.Task != "" {
+					task = out.Task + "; then: " + task
+				}
 				out.Task = task
 			}
 		default:
@@ -432,16 +447,41 @@ func TranscriptLine(cfg *TriggerConfig, rule *TriggerRule, m Message) string {
 	return fmt.Sprintf("[%s] %s: %s", m.Time.Local().Format("02/01 15:04"), who, text)
 }
 
-// writeTranscript writes the conversation, marking the messages at or after since.
-func writeTranscript(b *strings.Builder, cfg *TriggerConfig, rule *TriggerRule, messages []Message, since time.Time) {
+// writeTranscript writes the conversation, each message after its mark.
+func writeTranscript(b *strings.Builder, cfg *TriggerConfig, rule *TriggerRule, messages []Message, mark func(Message) string) {
 	for _, m := range messages {
-		marker := "   "
-		if !m.Time.Before(since) {
-			marker = ">> "
-		}
-		b.WriteString(marker)
+		b.WriteString(mark(m))
 		b.WriteString(TranscriptLine(cfg, rule, m))
 		b.WriteString("\n")
+	}
+}
+
+const (
+	noMark     = "   "
+	newMark    = ">> "
+	queuedMark = "++ "
+)
+
+// sinceMarker marks the messages at or after since as new.
+func sinceMarker(since time.Time) func(Message) string {
+	return func(m Message) string {
+		if m.Time.Before(since) {
+			return noMark
+		}
+		return newMark
+	}
+}
+
+// turnMarker marks the messages a turn answers and the queued ones.
+func turnMarker(ids []string, queued map[string]bool) func(Message) string {
+	return func(m Message) string {
+		switch {
+		case slices.Contains(ids, m.ID):
+			return newMark
+		case queued[m.ID]:
+			return queuedMark
+		}
+		return noMark
 	}
 }
 
@@ -450,6 +490,28 @@ func writeTranscript(b *strings.Builder, cfg *TriggerConfig, rule *TriggerRule, 
 // says whether a trigger word started the run, rather than the filter or a
 // follow-up: the instructions may give a run called by name a wider scope.
 func BuildPrompt(cfg *TriggerConfig, rule *TriggerRule, instructions string, messages []Message, since time.Time, byName bool) string {
+	legend := fmt.Sprintf("Messages marked with >> arrived since the one that triggered you (%s).\n\n",
+		since.Local().Format("02/01 15:04:05"))
+	return buildPrompt(cfg, rule, instructions, messages, sinceMarker(since), legend, byName)
+}
+
+// BuildTurnPrompt is BuildPrompt for a turn: it marks the turn's own messages
+// and the queued ones, which get a run of their own.
+func BuildTurnPrompt(cfg *TriggerConfig, rule *TriggerRule, instructions string, messages []Message, tn *turn, queued map[string]bool) string {
+	legend := "Messages marked with >> are the ones you answer now. The others are context; a later one may complete, correct or cancel what the >> ones ask.\n"
+	if len(queued) > 0 {
+		legend += queuedNote
+	}
+	if tn.waited {
+		legend += fmt.Sprintf("The >> messages waited while you were busy with something else. If your replies after them show that all they ask was already done, reply exactly %s.\n", AlreadyDoneMarker)
+	}
+	return buildPrompt(cfg, rule, instructions, messages, turnMarker(tn.ids, queued), legend+"\n", tn.byName)
+}
+
+// queuedNote explains the mark of the messages that wait in the queue.
+const queuedNote = "Messages marked with ++ wait in the queue and each gets its own run after this one: do not answer them and do not do what they ask now, even if they look urgent.\n"
+
+func buildPrompt(cfg *TriggerConfig, rule *TriggerRule, instructions string, messages []Message, mark func(Message) string, legend string, byName bool) string {
 	var b strings.Builder
 	b.WriteString(strings.TrimSpace(instructions))
 	b.WriteString("\n\n---\n\n")
@@ -461,9 +523,8 @@ func BuildPrompt(cfg *TriggerConfig, rule *TriggerRule, instructions string, mes
 		b.WriteString(notCalledByNameNote)
 	}
 	b.WriteString(mediaNote)
-	fmt.Fprintf(&b, "Messages marked with >> arrived since the one that triggered you (%s).\n\n",
-		since.Local().Format("02/01 15:04:05"))
-	writeTranscript(&b, cfg, rule, messages, since)
+	b.WriteString(legend)
+	writeTranscript(&b, cfg, rule, messages, mark)
 	fmt.Fprintf(&b, "\nReply with the WhatsApp message to send to %s, or exactly %s.\n", rule.ContactName, NoReplyMarker)
 	return b.String()
 }
@@ -479,13 +540,17 @@ const mediaNote = "Photos and documents appear as [image <path>] or [document <p
 	"Voice notes appear as [audio] followed by their transcript (automatic, it may contain mistakes).\n"
 
 // BuildTaskPrompt asks the task run to do what an earlier run asked for.
-func BuildTaskPrompt(cfg *TriggerConfig, rule *TriggerRule, instructions string, messages []Message, task string) string {
+func BuildTaskPrompt(cfg *TriggerConfig, rule *TriggerRule, instructions string, messages []Message, task string, queued map[string]bool) string {
 	var b strings.Builder
 	b.WriteString(strings.TrimSpace(instructions))
 	b.WriteString("\n\n---\n\n")
 	fmt.Fprintf(&b, "WhatsApp chat between %s and %s, most recent last.\n", cfg.OwnerName, rule.ContactName)
-	b.WriteString(mediaNote + "\n")
-	writeTranscript(&b, cfg, rule, messages, time.Now().Add(time.Hour))
+	b.WriteString(mediaNote)
+	if len(queued) > 0 {
+		b.WriteString(queuedNote)
+	}
+	b.WriteString("\n")
+	writeTranscript(&b, cfg, rule, messages, turnMarker(nil, queued))
 	fmt.Fprintf(&b, "\nThe task, as the conversation agreed it: %s\n", task)
 	fmt.Fprintf(&b, "\nWhen done, reply with the WhatsApp message to send to %s, followed by one %s line per file to send.\n",
 		rule.ContactName, attachDirective)
@@ -500,7 +565,7 @@ func BuildClassifierPrompt(cfg *TriggerConfig, rule *TriggerRule, instructions s
 	fmt.Fprintf(&b, "WhatsApp chat between %s and %s. Lines from \"Claude (you)\" are the assistant's earlier replies.\n",
 		cfg.OwnerName, rule.ContactName)
 	b.WriteString("Messages marked with >> are the new ones.\n\n")
-	writeTranscript(&b, cfg, rule, messages, since)
+	writeTranscript(&b, cfg, rule, messages, sinceMarker(since))
 	fmt.Fprintf(&b, "\nEnd with a last line that reads exactly %s %s or %s NO.\n", ClassifierVerdictLabel, ClassifierYes, ClassifierVerdictLabel)
 	return b.String()
 }
@@ -603,24 +668,47 @@ func RunClassifier(ctx context.Context, cfg *TriggerConfig, rule *TriggerRule, p
 
 type runnerFunc func(ctx context.Context, cfg *TriggerConfig, rule *TriggerRule, prompt string) (string, error)
 
-// pendingBatch is a batch of messages without keywords waiting for silence.
-type pendingBatch struct {
-	timer *time.Timer
-	first time.Time // when the first message of the batch arrived here
-	since time.Time // timestamp of the first message of the batch
-}
-
-// messageRef is the message a run reacts to: the one that started it.
+// messageRef is a message a run reacts to.
 type messageRef struct {
 	id     string
 	fromMe bool
 }
 
-// waitingRef is a message that has to wait for another run to end. shown is
-// closed once its waiting reaction was sent, so that the next one follows it.
-type waitingRef struct {
-	messageRef
+// turn is what one run answers: a message that calls us, or a batch of messages
+// that do not, with the pieces that followed it while it was in the queue.
+type turn struct {
+	// ref is the message that shows how far the turn is.
+	ref    messageRef
+	ids    []string  // all the messages of the turn
+	since  time.Time // timestamp of the first
+	last   time.Time // timestamp of the last
+	byName bool      // a keyword or a Reply opened it
+	waited bool      // it came while another turn was going
+	// shown is set when ref got the waiting reaction, and closed once that
+	// reaction was sent, so that the next one follows it.
 	shown chan struct{}
+}
+
+// add makes a message part of the turn.
+func (tn *turn) add(id string, sent time.Time) {
+	tn.ids = append(tn.ids, id)
+	if sent.After(tn.last) {
+		tn.last = sent
+	}
+}
+
+// pendingBatch is a turn of messages without keywords waiting for silence.
+type pendingBatch struct {
+	timer    *time.Timer
+	first    time.Time // when the first message of the batch arrived here
+	followup bool      // it follows a reply of ours, so it needs no filter
+	turn     *turn
+}
+
+// ownReply is a reply this bridge sent, as opposed to another device's.
+type ownReply struct {
+	chatJID, text string
+	at            time.Time
 }
 
 // Trigger watches incoming messages and runs Claude when a rule matches.
@@ -639,43 +727,35 @@ type Trigger struct {
 	now        func() time.Time
 	sleep      func(time.Duration)
 
-	mu            sync.Mutex
-	cfg           *TriggerConfig
-	modTime       time.Time
-	seen          map[string]time.Time
-	pending       map[string]*pendingBatch
-	keywordQueued map[string]bool
-	running       map[string]*sync.Mutex
-	// target is, per chat, the latest message that started or joined a run
-	// not yet started: the next run reacts to it.
-	target map[string]messageRef
-	// active counts, per chat, the runs going or queued behind the chat's lock.
-	active map[string]int
-	// waiting holds, per chat, the messages showing the waiting reaction. The
-	// next run takes them all, as it reads the whole recent conversation.
-	waiting map[string][]waitingRef
+	mu      sync.Mutex
+	cfg     *TriggerConfig
+	modTime time.Time
+	seen    map[string]time.Time
+	pending map[string]*pendingBatch
+	// queue holds, per chat, the turns not started yet, first come first
+	// served. working tells whether the chat has a worker going through them.
+	queue   map[string][]*turn
+	working map[string]bool
+	own     []ownReply
 }
 
 // NewTrigger creates a trigger reading its configuration from path.
 func NewTrigger(path string, store *MessageStore, send func(chatJID, text string) error, logf func(string, ...interface{})) *Trigger {
 	return &Trigger{
-		path:          path,
-		store:         store,
-		send:          send,
-		runner:        RunClaude,
-		classifier:    RunClassifier,
-		taskRunner:    RunTask,
-		transcribe:    Transcribe,
-		logf:          logf,
-		now:           time.Now,
-		sleep:         time.Sleep,
-		seen:          map[string]time.Time{},
-		pending:       map[string]*pendingBatch{},
-		keywordQueued: map[string]bool{},
-		running:       map[string]*sync.Mutex{},
-		target:        map[string]messageRef{},
-		active:        map[string]int{},
-		waiting:       map[string][]waitingRef{},
+		path:       path,
+		store:      store,
+		send:       send,
+		runner:     RunClaude,
+		classifier: RunClassifier,
+		taskRunner: RunTask,
+		transcribe: Transcribe,
+		logf:       logf,
+		now:        time.Now,
+		sleep:      time.Sleep,
+		seen:       map[string]time.Time{},
+		pending:    map[string]*pendingBatch{},
+		queue:      map[string][]*turn{},
+		working:    map[string]bool{},
 	}
 }
 
@@ -801,139 +881,171 @@ func (t *Trigger) handleText(chatJID, messageID, content, quotedID string, sent 
 		}
 	}
 
-	// A keyword, or a Reply to one of our messages, answers at once. The run
-	// reads the whole recent conversation, so it also covers a batch waiting
-	// for silence.
+	ref := messageRef{messageID, fromMe}
+	working := t.working[chatJID]
+
+	// A keyword, or a Reply to one of our messages, gets a turn of its own, at
+	// once when no other is going.
 	if cfg.Mentions(rule, content, sent, ageNow) || t.quotesOurReply(cfg, chatJID, quotedID) {
+		tn := &turn{ref: ref, since: sent, byName: true}
 		if p, ok := t.pending[chatJID]; ok {
 			p.timer.Stop()
 			delete(t.pending, chatJID)
-		}
-		t.target[chatJID] = messageRef{messageID, fromMe}
-		if t.keywordQueued[chatJID] {
-			// One of the active runs is the queued one this message joins.
-			if t.active[chatJID] > 1 {
-				t.markWaiting(cfg, chatJID, messageRef{messageID, fromMe})
+			if p.followup {
+				// It may be a request of its own, such as a "yes" to a question
+				// of ours: it goes first instead of merging into this one.
+				t.enqueue(cfg, chatJID, p.turn)
+			} else {
+				tn.ids, tn.since = p.turn.ids, p.turn.since
 			}
-			return
 		}
-		if t.active[chatJID] > 0 {
-			t.markWaiting(cfg, chatJID, messageRef{messageID, fromMe})
-		}
-		t.keywordQueued[chatJID] = true
-		t.active[chatJID]++
-		t.logf("Trigger: message %s in %s calls us (keyword or Reply), answering now", messageID, chatJID)
-		go t.execute(chatJID, sent, false)
+		tn.add(messageID, sent)
+		t.logf("Trigger: message %s in %s calls us (keyword or Reply)", messageID, chatJID)
+		t.enqueue(cfg, chatJID, tn)
+		return
+	}
+
+	// A message without a keyword goes with the queued one it follows, as people
+	// split a request over several messages. After a reply of ours it may answer
+	// that instead, so it does not.
+	if tn := t.lastQueued(chatJID, fromMe); tn != nil && t.pending[chatJID] == nil && !t.repliedSince(cfg, chatJID, tn.last, true) {
+		tn.add(messageID, sent)
 		return
 	}
 
 	// Without a filter, a batch opens only for a follow-up: the contact
 	// writing within followup_seconds of one of our replies.
-	if rule.ClassifierPromptFile == "" {
-		if _, ok := t.pending[chatJID]; !ok && (fromMe || !t.inFollowup(cfg, chatJID, sent)) {
-			return
-		}
-	}
-	// A follow-up that comes while a run is going waits for it. A message only
-	// the filter may pick up shows nothing: it is probably not for us.
-	if !fromMe && t.active[chatJID] > 0 && t.inFollowup(cfg, chatJID, sent) {
-		t.markWaiting(cfg, chatJID, messageRef{messageID, fromMe})
-	}
-	// Any message in the chat, from either side, pushes a waiting batch back,
-	// up to max_debounce_seconds after its first message.
-	if p, ok := t.pending[chatJID]; ok {
-		if now.Sub(p.first) < time.Duration(cfg.MaxDebounceSeconds)*time.Second {
-			p.timer.Reset(time.Duration(cfg.DebounceSeconds) * time.Second)
-		}
-		t.target[chatJID] = messageRef{messageID, fromMe}
+	followup := !fromMe && t.inFollowup(cfg, chatJID, sent)
+	p, open := t.pending[chatJID]
+	if !open && (fromMe || (rule.ClassifierPromptFile == "" && !followup)) {
 		return
 	}
-	// Only the contact opens a batch: the owner does not ask himself questions.
-	if fromMe {
+	if !open {
+		// Only the contact opens a batch: the owner does not ask himself
+		// questions.
+		p = &pendingBatch{first: now, turn: &turn{ref: ref, since: sent}}
+		p.timer = time.AfterFunc(time.Duration(cfg.DebounceSeconds)*time.Second, func() {
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			if t.pending[chatJID] != p {
+				return
+			}
+			delete(t.pending, chatJID)
+			t.enqueue(t.config(), chatJID, p.turn)
+		})
+		t.pending[chatJID] = p
+	} else if now.Sub(p.first) < time.Duration(cfg.MaxDebounceSeconds)*time.Second {
+		// Any message in the chat, from either side, pushes a waiting batch
+		// back, up to max_debounce_seconds after its first message.
+		p.timer.Reset(time.Duration(cfg.DebounceSeconds) * time.Second)
+	}
+	p.turn.add(messageID, sent)
+	p.followup = p.followup || followup
+	if p.turn.shown == nil {
+		p.turn.ref = ref
+		// A message only the filter may pick up shows nothing: it is probably
+		// not for us.
+		if working && followup {
+			t.showWaiting(cfg, chatJID, p.turn)
+		}
+	}
+}
+
+// lastQueued returns the last turn of the chat not started yet that the owner
+// (fromMe) or the contact opened, or nil. t.mu must be held.
+func (t *Trigger) lastQueued(chatJID string, fromMe bool) *turn {
+	q := t.queue[chatJID]
+	for i := len(q) - 1; i >= 0; i-- {
+		if q[i].ref.fromMe == fromMe {
+			return q[i]
+		}
+	}
+	return nil
+}
+
+// enqueue gives a turn its place in the chat's queue and starts the worker when
+// the chat has none. t.mu must be held.
+func (t *Trigger) enqueue(cfg *TriggerConfig, chatJID string, tn *turn) {
+	t.queue[chatJID] = append(t.queue[chatJID], tn)
+	if !t.working[chatJID] {
+		t.working[chatJID] = true
+		go t.work(chatJID)
 		return
 	}
-	t.target[chatJID] = messageRef{messageID, fromMe}
-	p := &pendingBatch{first: now, since: sent}
-	p.timer = time.AfterFunc(time.Duration(cfg.DebounceSeconds)*time.Second, func() {
+	tn.waited = true
+	if tn.byName {
+		t.showWaiting(cfg, chatJID, tn)
+	}
+}
+
+// work runs the queued turns of a chat one at a time, until none is left.
+func (t *Trigger) work(chatJID string) {
+	primarySilent := false
+	for {
 		t.mu.Lock()
-		if t.pending[chatJID] != p {
+		q := t.queue[chatJID]
+		if len(q) == 0 {
+			delete(t.queue, chatJID)
+			delete(t.working, chatJID)
 			t.mu.Unlock()
 			return
 		}
-		delete(t.pending, chatJID)
-		t.active[chatJID]++
+		tn := q[0]
+		t.queue[chatJID] = q[1:]
+		cfg := t.config()
 		t.mu.Unlock()
-		t.execute(chatJID, p.since, true)
-	})
-	t.pending[chatJID] = p
+		primarySilent = t.execute(cfg, chatJID, tn, primarySilent)
+	}
 }
 
-// chatLock serialises the runs of one chat.
-func (t *Trigger) chatLock(chatJID string) *sync.Mutex {
+// queuedIDs returns the messages of the chat that wait for a turn of their own.
+func (t *Trigger) queuedIDs(chatJID string) map[string]bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	l, ok := t.running[chatJID]
-	if !ok {
-		l = &sync.Mutex{}
-		t.running[chatJID] = l
+	ids := map[string]bool{}
+	for _, tn := range t.queue[chatJID] {
+		for _, id := range tn.ids {
+			ids[id] = true
+		}
 	}
-	return l
+	if p, ok := t.pending[chatJID]; ok && p.followup {
+		for _, id := range p.turn.ids {
+			ids[id] = true
+		}
+	}
+	return ids
 }
 
-// markWaiting shows on a message that it has to wait for the run in progress.
+// showWaiting shows on a turn's message that it has to wait for another turn.
 // A fallback shows nothing: the primary handles the message, and both react
 // from the same account. t.mu must be held.
-func (t *Trigger) markWaiting(cfg *TriggerConfig, chatJID string, ref messageRef) {
-	if cfg.Role != RolePrimary {
+func (t *Trigger) showWaiting(cfg *TriggerConfig, chatJID string, tn *turn) {
+	if cfg == nil || cfg.Role != RolePrimary || tn.shown != nil {
 		return
 	}
-	w := waitingRef{ref, make(chan struct{})}
-	t.waiting[chatJID] = append(t.waiting[chatJID], w)
-	t.logf("Trigger: message %s in %s waits for the run in progress", ref.id, chatJID)
+	ref, shown := tn.ref, make(chan struct{})
+	tn.shown = shown
+	t.logf("Trigger: message %s in %s waits for its turn", ref.id, chatJID)
 	go func() {
-		defer close(w.shown)
+		defer close(shown)
 		t.reactTo(chatJID, ref, cfg.WaitingReaction)
 	}()
 }
 
-// execute answers in a chat. With classify, the classifier first decides
-// whether the messages since since need an answer at all. The caller has
-// already counted the run in t.active.
-func (t *Trigger) execute(chatJID string, since time.Time, classify bool) {
-	lock := t.chatLock(chatJID)
-	lock.Lock()
-	defer lock.Unlock()
-	defer func() {
-		t.mu.Lock()
-		t.active[chatJID]--
-		t.mu.Unlock()
-	}()
-
-	t.mu.Lock()
-	if !classify {
-		// From here on a new keyword needs a run of its own.
-		t.keywordQueued[chatJID] = false
+// execute runs one turn. Unless the turn was called by name, the classifier
+// first decides whether it needs an answer at all. On a fallback,
+// primarySilent says that the primary left the previous turn to us; execute
+// returns the same about this one.
+func (t *Trigger) execute(cfg *TriggerConfig, chatJID string, tn *turn, primarySilent bool) (silent bool) {
+	if tn.shown != nil {
+		<-tn.shown
 	}
-	waiting := t.waiting[chatJID]
-	delete(t.waiting, chatJID)
-	cfg := t.config()
-	t.mu.Unlock()
-	refs := make([]messageRef, 0, len(waiting)+1)
-	for _, w := range waiting {
-		<-w.shown
-		refs = append(refs, w.messageRef)
-	}
-	reactAll := func(emoji string) {
-		for _, ref := range refs {
-			t.reactTo(chatJID, ref, emoji)
-		}
-	}
-	// Until the run takes the messages on, leaving takes the waiting reaction
-	// back.
+	react := func(emoji string) { t.reactTo(chatJID, tn.ref, emoji) }
+	// Until the turn starts for good, leaving takes the waiting reaction back.
 	takenOn := false
 	defer func() {
-		if !takenOn {
-			reactAll("")
+		if !takenOn && tn.shown != nil {
+			react("")
 		}
 	}()
 	if cfg == nil || cfg.Role == RoleOff {
@@ -945,20 +1057,24 @@ func (t *Trigger) execute(chatJID string, since time.Time, classify bool) {
 	}
 
 	if cfg.Role == RoleFallback {
-		t.logf("Trigger: fallback, waiting %ds for the primary to answer in %s", cfg.FallbackDelaySeconds, chatJID)
-		t.sleep(time.Duration(cfg.FallbackDelaySeconds) * time.Second)
-		if t.answeredSince(cfg, chatJID, since) {
-			t.logf("Trigger: the primary answered in %s, nothing to do", chatJID)
-			return
+		delay := time.Duration(cfg.FallbackDelaySeconds) * time.Second
+		if primarySilent {
+			// The primary is away: count from the message, not from now.
+			delay -= t.now().Sub(tn.since)
 		}
+		if delay > 0 {
+			t.logf("Trigger: fallback, waiting %s for the primary to answer in %s", delay.Round(time.Second), chatJID)
+			t.sleep(delay)
+		}
+		if t.repliedSince(cfg, chatJID, tn.since, false) {
+			t.logf("Trigger: the primary answered in %s, nothing to do", chatJID)
+			return false
+		}
+		silent = true
 	}
 
-	byName := !classify
-	t.mu.Lock()
-	ref := t.target[chatJID]
-	delete(t.target, chatJID)
-	t.mu.Unlock()
-	if classify && t.inFollowup(cfg, chatJID, since) {
+	classify := !tn.byName
+	if classify && t.inFollowup(cfg, chatJID, tn.since) {
 		t.logf("Trigger: %s is answering a reply of ours, skipping the classifier", chatJID)
 		classify = false
 	}
@@ -967,7 +1083,7 @@ func (t *Trigger) execute(chatJID string, since time.Time, classify bool) {
 		return
 	}
 	if classify {
-		needed, err := t.classify(cfg, rule, since)
+		needed, err := t.classify(cfg, rule, tn.since)
 		if err != nil {
 			t.logf("Trigger: classifier run for %s failed: %v", chatJID, err)
 			return
@@ -980,52 +1096,54 @@ func (t *Trigger) execute(chatJID string, since time.Time, classify bool) {
 	}
 
 	takenOn = true
-	if ref.id != "" && !slices.Contains(refs, ref) {
-		refs = append(refs, ref)
-	}
-	reactAll(cfg.AckReaction)
+	react(cfg.AckReaction)
 	stopNotice := t.workingNotice(cfg, chatJID)
-	reply, err := t.ask(cfg, rule, since, byName)
+	reply, err := t.ask(cfg, rule, tn)
 	stopNotice()
 	if err != nil {
 		t.logf("Trigger: Claude run for %s failed: %v", chatJID, err)
-		reactAll(cfg.FailedReaction)
+		react(cfg.FailedReaction)
 		return
 	}
 	if reply == "" {
 		t.logf("Trigger: Claude decided the message in %s was not for it", chatJID)
-		reactAll("")
+		react("")
 		return
 	}
-	if cfg.Role == RoleFallback && t.answeredSince(cfg, chatJID, since) {
-		t.logf("Trigger: the primary answered in %s while this run was going, dropping its reply", chatJID)
+	if isAlreadyDone(reply) {
+		t.logf("Trigger: an earlier run already did what %s in %s asks", tn.ref.id, chatJID)
+		react(cfg.DoneReaction)
 		return
+	}
+	if cfg.Role == RoleFallback && t.repliedSince(cfg, chatJID, tn.since, false) {
+		t.logf("Trigger: the primary answered in %s while this run was going, dropping its reply", chatJID)
+		return false
 	}
 	out := ParseRunOutput(reply)
 	if !t.deliver(cfg, rule, out) {
-		reactAll(cfg.FailedReaction)
+		react(cfg.FailedReaction)
 		return
 	}
 	if out.Task == "" {
-		reactAll(cfg.DoneReaction)
+		react(cfg.DoneReaction)
 		return
 	}
 	if rule.TaskPromptFile == "" {
 		t.logf("Trigger: the run asked for a task in %s but the rule has no task_prompt_file: %s", chatJID, out.Task)
-		reactAll(cfg.DoneReaction)
+		react(cfg.DoneReaction)
 		return
 	}
 	t.logf("Trigger: starting a task in %s: %s", chatJID, out.Task)
 	if out.Text == "" && cfg.WorkingText != "" {
-		t.send(chatJID, cfg.FormatReply(cfg.WorkingText))
+		t.say(chatJID, cfg.FormatReply(cfg.WorkingText))
 	}
 	result, err := t.runTask(cfg, rule, out.Task)
 	if err != nil {
 		t.logf("Trigger: task run for %s failed: %v", chatJID, err)
 		if cfg.TaskFailedText != "" {
-			t.send(chatJID, cfg.FormatReply(cfg.TaskFailedText))
+			t.say(chatJID, cfg.FormatReply(cfg.TaskFailedText))
 		}
-		reactAll(cfg.FailedReaction)
+		react(cfg.FailedReaction)
 		return
 	}
 	taskOut := ParseRunOutput(result)
@@ -1033,10 +1151,36 @@ func (t *Trigger) execute(chatJID string, since time.Time, classify bool) {
 		t.logf("Trigger: a task run cannot start another task, ignoring: %s", taskOut.Task)
 	}
 	if t.deliver(cfg, rule, taskOut) {
-		reactAll(cfg.DoneReaction)
+		react(cfg.DoneReaction)
 	} else {
-		reactAll(cfg.FailedReaction)
+		react(cfg.FailedReaction)
 	}
+	return
+}
+
+// say sends a text to the chat and remembers that it was us.
+func (t *Trigger) say(chatJID, text string) error {
+	now := t.now()
+	t.mu.Lock()
+	kept := t.own[:0]
+	for _, o := range t.own {
+		if now.Sub(o.at) < 2*time.Hour {
+			kept = append(kept, o)
+		}
+	}
+	t.own = append(kept, ownReply{chatJID, text, now})
+	t.mu.Unlock()
+	return t.send(chatJID, text)
+}
+
+// isOwn reports whether this bridge sent a stored reply. t.mu must be held.
+func (t *Trigger) isOwn(chatJID string, m Message) bool {
+	for _, o := range t.own {
+		if o.chatJID == chatJID && o.text == m.Content && m.Time.Sub(o.at).Abs() < 2*time.Minute {
+			return true
+		}
+	}
+	return false
 }
 
 // quotesOurReply reports whether quotedID is one of our replies in chatJID.
@@ -1069,7 +1213,7 @@ func (t *Trigger) workingNotice(cfg *TriggerConfig, chatJID string) func() {
 	}
 	timer := time.AfterFunc(time.Duration(cfg.WorkingAfterSeconds)*time.Second, func() {
 		t.logf("Trigger: the run in %s is taking a while, telling the chat", chatJID)
-		if err := t.send(chatJID, cfg.FormatReply(cfg.WorkingText)); err != nil {
+		if err := t.say(chatJID, cfg.FormatReply(cfg.WorkingText)); err != nil {
 			t.logf("Trigger: sending the working notice to %s failed: %v", chatJID, err)
 		}
 	})
@@ -1081,7 +1225,7 @@ func (t *Trigger) workingNotice(cfg *TriggerConfig, chatJID string) func() {
 func (t *Trigger) deliver(cfg *TriggerConfig, rule *TriggerRule, out RunOutput) bool {
 	chatJID := rule.ChatJID
 	if out.Text != "" {
-		if err := t.send(chatJID, cfg.FormatReply(out.Text)); err != nil {
+		if err := t.say(chatJID, cfg.FormatReply(out.Text)); err != nil {
 			t.logf("Trigger: sending the reply to %s failed: %v", chatJID, err)
 			return false
 		}
@@ -1126,7 +1270,7 @@ func (t *Trigger) runTask(cfg *TriggerConfig, rule *TriggerRule, task string) (s
 	if err != nil {
 		return "", err
 	}
-	prompt := BuildTaskPrompt(cfg, rule, string(instructions), t.withMediaPaths(rule.ChatJID, recent), task)
+	prompt := BuildTaskPrompt(cfg, rule, string(instructions), t.withMediaPaths(rule.ChatJID, recent), task, t.queuedIDs(rule.ChatJID))
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(cfg.TaskTimeoutSeconds)*time.Second)
 	defer cancel()
 	out, err := t.taskRunner(ctx, cfg, rule, prompt)
@@ -1203,21 +1347,49 @@ func (t *Trigger) classifyMessages(cfg *TriggerConfig, rule *TriggerRule, messag
 	return ParseVerdict(out), strings.TrimSpace(out), nil
 }
 
-// ask builds the prompt from the stored conversation and runs Claude.
-func (t *Trigger) ask(cfg *TriggerConfig, rule *TriggerRule, since time.Time, byName bool) (string, error) {
-	recent, err := t.recentMessages(rule.ChatJID, cfg.ContextMessages)
+// ask builds the prompt for a turn from the stored conversation and runs Claude.
+func (t *Trigger) ask(cfg *TriggerConfig, rule *TriggerRule, tn *turn) (string, error) {
+	recent, err := t.turnMessages(rule.ChatJID, cfg.ContextMessages, tn)
 	if err != nil {
 		return "", err
 	}
-	return t.askMessages(cfg, rule, recent, since, byName)
+	queued := t.queuedIDs(rule.ChatJID)
+	return t.askPrompt(cfg, rule, func(instructions string) string {
+		return BuildTurnPrompt(cfg, rule, instructions, t.withMediaPaths(rule.ChatJID, recent), tn, queued)
+	})
+}
+
+// turnMessages returns the last n messages of the chat, or more when the turn
+// waited so long that its own messages are further back.
+func (t *Trigger) turnMessages(chatJID string, n int, tn *turn) ([]Message, error) {
+	const before, most = 10, 300
+	all, err := t.recentMessages(chatJID, max(n, most))
+	if err != nil {
+		return nil, err
+	}
+	start := max(0, len(all)-n)
+	for i, m := range all {
+		if slices.Contains(tn.ids, m.ID) {
+			start = min(start, max(0, i-before))
+			break
+		}
+	}
+	return all[start:], nil
 }
 
 func (t *Trigger) askMessages(cfg *TriggerConfig, rule *TriggerRule, messages []Message, since time.Time, byName bool) (string, error) {
+	return t.askPrompt(cfg, rule, func(instructions string) string {
+		return BuildPrompt(cfg, rule, instructions, t.withMediaPaths(rule.ChatJID, messages), since, byName)
+	})
+}
+
+// askPrompt runs Claude on the prompt build makes from the rule's instructions.
+func (t *Trigger) askPrompt(cfg *TriggerConfig, rule *TriggerRule, build func(instructions string) string) (string, error) {
 	instructions, err := os.ReadFile(rule.PromptFile)
 	if err != nil {
 		return "", fmt.Errorf("reading prompt file: %w", err)
 	}
-	prompt := BuildPrompt(cfg, rule, string(instructions), t.withMediaPaths(rule.ChatJID, messages), since, byName)
+	prompt := build(string(instructions))
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(cfg.TimeoutSeconds)*time.Second)
 	defer cancel()
 	out, err := t.runner(ctx, cfg, rule, prompt)
@@ -1228,15 +1400,21 @@ func (t *Trigger) askMessages(cfg *TriggerConfig, rule *TriggerRule, messages []
 	return ParseReply(cfg.StripReplyPrefix(out)), nil
 }
 
-// answeredSince reports whether a reply of ours reached the chat at or after since.
-func (t *Trigger) answeredSince(cfg *TriggerConfig, chatJID string, since time.Time) bool {
+// repliedSince reports whether a reply reached the chat at or after since. With
+// own false, the ones this bridge sent do not count, only another device's.
+// t.mu must be held when own is true and must not be when it is false.
+func (t *Trigger) repliedSince(cfg *TriggerConfig, chatJID string, since time.Time, own bool) bool {
 	recent, err := t.store.GetMessages(chatJID, 50)
 	if err != nil {
 		t.logf("Trigger: cannot read %s to look for a reply: %v", chatJID, err)
 		return false
 	}
+	if !own {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+	}
 	for _, m := range recent {
-		if m.IsFromMe && cfg.IsReply(m.Content) && !m.Time.Before(since) {
+		if m.IsFromMe && cfg.IsReply(m.Content) && !m.Time.Before(since) && (own || !t.isOwn(chatJID, m)) {
 			return true
 		}
 	}
