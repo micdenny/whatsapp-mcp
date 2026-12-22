@@ -56,6 +56,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -111,6 +112,7 @@ type TriggerConfig struct {
 	TaskTimeoutSeconds   int           `json:"task_timeout_seconds"`
 	MaxAttachmentMB      int           `json:"max_attachment_mb"`
 	TaskFailedText       string        `json:"task_failed_text"`
+	WaitingReaction      string        `json:"waiting_reaction"`
 	AckReaction          string        `json:"ack_reaction"`
 	DoneReaction         string        `json:"done_reaction"`
 	FailedReaction       string        `json:"failed_reaction"`
@@ -193,6 +195,7 @@ func ParseTriggerConfig(data []byte) (*TriggerConfig, error) {
 			*v = def
 		}
 	}
+	setText(&cfg.WaitingReaction, "⏳")
 	setText(&cfg.AckReaction, "👀")
 	setText(&cfg.DoneReaction, "✅")
 	setText(&cfg.FailedReaction, "❌")
@@ -613,6 +616,13 @@ type messageRef struct {
 	fromMe bool
 }
 
+// waitingRef is a message that has to wait for another run to end. shown is
+// closed once its waiting reaction was sent, so that the next one follows it.
+type waitingRef struct {
+	messageRef
+	shown chan struct{}
+}
+
 // Trigger watches incoming messages and runs Claude when a rule matches.
 type Trigger struct {
 	path       string
@@ -639,6 +649,11 @@ type Trigger struct {
 	// target is, per chat, the latest message that started or joined a run
 	// not yet started: the next run reacts to it.
 	target map[string]messageRef
+	// active counts, per chat, the runs going or queued behind the chat's lock.
+	active map[string]int
+	// waiting holds, per chat, the messages showing the waiting reaction. The
+	// next run takes them all, as it reads the whole recent conversation.
+	waiting map[string][]waitingRef
 }
 
 // NewTrigger creates a trigger reading its configuration from path.
@@ -659,6 +674,8 @@ func NewTrigger(path string, store *MessageStore, send func(chatJID, text string
 		keywordQueued: map[string]bool{},
 		running:       map[string]*sync.Mutex{},
 		target:        map[string]messageRef{},
+		active:        map[string]int{},
+		waiting:       map[string][]waitingRef{},
 	}
 }
 
@@ -794,9 +811,17 @@ func (t *Trigger) handleText(chatJID, messageID, content, quotedID string, sent 
 		}
 		t.target[chatJID] = messageRef{messageID, fromMe}
 		if t.keywordQueued[chatJID] {
+			// One of the active runs is the queued one this message joins.
+			if t.active[chatJID] > 1 {
+				t.markWaiting(cfg, chatJID, messageRef{messageID, fromMe})
+			}
 			return
 		}
+		if t.active[chatJID] > 0 {
+			t.markWaiting(cfg, chatJID, messageRef{messageID, fromMe})
+		}
 		t.keywordQueued[chatJID] = true
+		t.active[chatJID]++
 		t.logf("Trigger: message %s in %s calls us (keyword or Reply), answering now", messageID, chatJID)
 		go t.execute(chatJID, sent, false)
 		return
@@ -808,6 +833,11 @@ func (t *Trigger) handleText(chatJID, messageID, content, quotedID string, sent 
 		if _, ok := t.pending[chatJID]; !ok && (fromMe || !t.inFollowup(cfg, chatJID, sent)) {
 			return
 		}
+	}
+	// A follow-up that comes while a run is going waits for it. A message only
+	// the filter may pick up shows nothing: it is probably not for us.
+	if !fromMe && t.active[chatJID] > 0 && t.inFollowup(cfg, chatJID, sent) {
+		t.markWaiting(cfg, chatJID, messageRef{messageID, fromMe})
 	}
 	// Any message in the chat, from either side, pushes a waiting batch back,
 	// up to max_debounce_seconds after its first message.
@@ -831,6 +861,7 @@ func (t *Trigger) handleText(chatJID, messageID, content, quotedID string, sent 
 			return
 		}
 		delete(t.pending, chatJID)
+		t.active[chatJID]++
 		t.mu.Unlock()
 		t.execute(chatJID, p.since, true)
 	})
@@ -849,20 +880,62 @@ func (t *Trigger) chatLock(chatJID string) *sync.Mutex {
 	return l
 }
 
+// markWaiting shows on a message that it has to wait for the run in progress.
+// A fallback shows nothing: the primary handles the message, and both react
+// from the same account. t.mu must be held.
+func (t *Trigger) markWaiting(cfg *TriggerConfig, chatJID string, ref messageRef) {
+	if cfg.Role != RolePrimary {
+		return
+	}
+	w := waitingRef{ref, make(chan struct{})}
+	t.waiting[chatJID] = append(t.waiting[chatJID], w)
+	t.logf("Trigger: message %s in %s waits for the run in progress", ref.id, chatJID)
+	go func() {
+		defer close(w.shown)
+		t.reactTo(chatJID, ref, cfg.WaitingReaction)
+	}()
+}
+
 // execute answers in a chat. With classify, the classifier first decides
-// whether the messages since since need an answer at all.
+// whether the messages since since need an answer at all. The caller has
+// already counted the run in t.active.
 func (t *Trigger) execute(chatJID string, since time.Time, classify bool) {
 	lock := t.chatLock(chatJID)
 	lock.Lock()
 	defer lock.Unlock()
+	defer func() {
+		t.mu.Lock()
+		t.active[chatJID]--
+		t.mu.Unlock()
+	}()
 
 	t.mu.Lock()
 	if !classify {
 		// From here on a new keyword needs a run of its own.
 		t.keywordQueued[chatJID] = false
 	}
+	waiting := t.waiting[chatJID]
+	delete(t.waiting, chatJID)
 	cfg := t.config()
 	t.mu.Unlock()
+	refs := make([]messageRef, 0, len(waiting)+1)
+	for _, w := range waiting {
+		<-w.shown
+		refs = append(refs, w.messageRef)
+	}
+	reactAll := func(emoji string) {
+		for _, ref := range refs {
+			t.reactTo(chatJID, ref, emoji)
+		}
+	}
+	// Until the run takes the messages on, leaving takes the waiting reaction
+	// back.
+	takenOn := false
+	defer func() {
+		if !takenOn {
+			reactAll("")
+		}
+	}()
 	if cfg == nil || cfg.Role == RoleOff {
 		return
 	}
@@ -906,18 +979,22 @@ func (t *Trigger) execute(chatJID string, since time.Time, classify bool) {
 		t.logf("Trigger: the classifier found an open question in %s, answering", chatJID)
 	}
 
-	t.reactTo(chatJID, ref, cfg.AckReaction)
+	takenOn = true
+	if ref.id != "" && !slices.Contains(refs, ref) {
+		refs = append(refs, ref)
+	}
+	reactAll(cfg.AckReaction)
 	stopNotice := t.workingNotice(cfg, chatJID)
 	reply, err := t.ask(cfg, rule, since, byName)
 	stopNotice()
 	if err != nil {
 		t.logf("Trigger: Claude run for %s failed: %v", chatJID, err)
-		t.reactTo(chatJID, ref, cfg.FailedReaction)
+		reactAll(cfg.FailedReaction)
 		return
 	}
 	if reply == "" {
 		t.logf("Trigger: Claude decided the message in %s was not for it", chatJID)
-		t.reactTo(chatJID, ref, "")
+		reactAll("")
 		return
 	}
 	if cfg.Role == RoleFallback && t.answeredSince(cfg, chatJID, since) {
@@ -926,16 +1003,16 @@ func (t *Trigger) execute(chatJID string, since time.Time, classify bool) {
 	}
 	out := ParseRunOutput(reply)
 	if !t.deliver(cfg, rule, out) {
-		t.reactTo(chatJID, ref, cfg.FailedReaction)
+		reactAll(cfg.FailedReaction)
 		return
 	}
 	if out.Task == "" {
-		t.reactTo(chatJID, ref, cfg.DoneReaction)
+		reactAll(cfg.DoneReaction)
 		return
 	}
 	if rule.TaskPromptFile == "" {
 		t.logf("Trigger: the run asked for a task in %s but the rule has no task_prompt_file: %s", chatJID, out.Task)
-		t.reactTo(chatJID, ref, cfg.DoneReaction)
+		reactAll(cfg.DoneReaction)
 		return
 	}
 	t.logf("Trigger: starting a task in %s: %s", chatJID, out.Task)
@@ -948,7 +1025,7 @@ func (t *Trigger) execute(chatJID string, since time.Time, classify bool) {
 		if cfg.TaskFailedText != "" {
 			t.send(chatJID, cfg.FormatReply(cfg.TaskFailedText))
 		}
-		t.reactTo(chatJID, ref, cfg.FailedReaction)
+		reactAll(cfg.FailedReaction)
 		return
 	}
 	taskOut := ParseRunOutput(result)
@@ -956,9 +1033,9 @@ func (t *Trigger) execute(chatJID string, since time.Time, classify bool) {
 		t.logf("Trigger: a task run cannot start another task, ignoring: %s", taskOut.Task)
 	}
 	if t.deliver(cfg, rule, taskOut) {
-		t.reactTo(chatJID, ref, cfg.DoneReaction)
+		reactAll(cfg.DoneReaction)
 	} else {
-		t.reactTo(chatJID, ref, cfg.FailedReaction)
+		reactAll(cfg.FailedReaction)
 	}
 }
 

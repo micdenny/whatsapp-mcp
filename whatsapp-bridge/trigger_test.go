@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -836,4 +837,162 @@ func TestWithoutAFilterAFollowUpStillGetsAnAnswer(t *testing.T) {
 	if prompt := f.prompt(); !strings.Contains(prompt, notCalledByNameNote) {
 		t.Errorf("a follow-up is told it was called by name:\n%s", prompt)
 	}
+}
+
+// waitReactions waits until the reactions are exactly want, in any order
+// within each space-separated group, and in the order of the groups.
+func (f *fakeTrigger) waitReactions(t *testing.T, want ...string) {
+	t.Helper()
+	normal := func(got []string) string {
+		var out []string
+		for _, g := range want {
+			n := len(strings.Fields(g))
+			if n > len(got) {
+				n = len(got)
+			}
+			part := append([]string(nil), got[:n]...)
+			sort.Strings(part)
+			out = append(out, strings.Join(part, " "))
+			got = got[n:]
+		}
+		return strings.Join(append(out, got...), " | ")
+	}
+	var sorted []string
+	for _, g := range want {
+		part := strings.Fields(g)
+		sort.Strings(part)
+		sorted = append(sorted, strings.Join(part, " "))
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		got := f.reacted()
+		if normal(got) == strings.Join(sorted, " | ") {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("reactions = %v, want %v", got, want)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestAMessageDuringARunShowsItIsWaiting(t *testing.T) {
+	f := newTestTrigger(t, RolePrimary, "ok", "NO", false)
+	f.runGate = make(chan struct{})
+	now := time.Now()
+	f.message(t, "a", "Claudio quanto tempo ho?", now, false)
+	<-f.runsStarted
+	f.waitReactions(t, "a:👀")
+	f.message(t, "b", "Claudio e per la 104?", now, false)
+	f.waitReactions(t, "a:👀", "b:⏳") // at once, while the first run is still going
+	f.message(t, "c", "Claudio rispondi", now, true)
+	f.message(t, "d", "a che ora torni?", now, false) // not for us
+	f.waitReactions(t, "a:👀", "b:⏳", "c:⏳")
+	f.runGate <- struct{}{}
+	<-f.runsStarted
+	f.waitReactions(t, "a:👀", "b:⏳", "c:⏳", "a:✅", "b:👀 c:👀")
+	f.runGate <- struct{}{}
+	f.waitReactions(t, "a:👀", "b:⏳", "c:⏳", "a:✅", "b:👀 c:👀", "b:✅ c:✅")
+
+	// Nothing is left over: the next message is taken on at once.
+	time.Sleep(50 * time.Millisecond)
+	f.message(t, "e", "Claudio ci sei?", time.Now(), false)
+	<-f.runsStarted
+	f.runGate <- struct{}{}
+	f.waitReactions(t, "a:👀", "b:⏳", "c:⏳", "a:✅", "b:👀 c:👀", "b:✅ c:✅", "e:👀", "e:✅")
+}
+
+func TestAWaitingMessageNotForUsLosesTheHourglass(t *testing.T) {
+	f := newTestTrigger(t, RolePrimary, "NO_REPLY", "NO", false)
+	f.runGate = make(chan struct{})
+	now := time.Now()
+	f.message(t, "a", "Claudio il collega", now, false)
+	<-f.runsStarted
+	f.message(t, "b", "sempre Claudio", now, false)
+	f.waitReactions(t, "a:👀", "b:⏳")
+	f.runGate <- struct{}{}
+	<-f.runsStarted
+	f.runGate <- struct{}{}
+	f.waitReactions(t, "a:👀", "b:⏳", "a:", "b:👀", "b:")
+}
+
+func TestTurningTheTriggerOffTakesTheHourglassBack(t *testing.T) {
+	f := newTestTrigger(t, RolePrimary, "ok", "NO", false)
+	f.runGate = make(chan struct{})
+	now := time.Now()
+	f.message(t, "a", "Claudio uno", now, false)
+	<-f.runsStarted
+	f.message(t, "b", "Claudio due", now, false)
+	f.waitReactions(t, "a:👀", "b:⏳")
+	path := filepath.Join(f.dir, "store", "triggers.json")
+	cfg, _ := os.ReadFile(path)
+	os.WriteFile(path, []byte(strings.Replace(string(cfg), `"role":"primary"`, `"role":"off"`, 1)), 0644)
+	os.Chtimes(path, now.Add(time.Minute), now.Add(time.Minute))
+	f.runGate <- struct{}{}
+	f.waitReactions(t, "a:👀", "b:⏳", "a:✅", "b:")
+}
+
+func TestAFollowUpDuringATaskShowsItIsWaiting(t *testing.T) {
+	f := newTestTrigger(t, RolePrimary, "Ok, la preparo\nTASK: domanda", "NO", false)
+	path := filepath.Join(f.dir, "store", "triggers.json")
+	cfg, _ := os.ReadFile(path)
+	prompt := filepath.ToSlash(filepath.Join(f.dir, "prompt.md"))
+	os.WriteFile(path, []byte(strings.Replace(string(cfg), `"prompt_file"`, `"task_prompt_file":"`+prompt+`","task_args":["-p"],"prompt_file"`, 1)), 0644)
+	taskGate, taskStarted := make(chan struct{}), make(chan struct{})
+	f.taskRunner = func(context.Context, *TriggerConfig, *TriggerRule, string) (string, error) {
+		taskStarted <- struct{}{}
+		<-taskGate
+		return "Fatto", nil
+	}
+	f.message(t, "a", "Claudio prepara la domanda", time.Now(), false)
+	<-taskStarted
+	time.Sleep(20 * time.Millisecond)
+	f.message(t, "m", "io esco", time.Now(), true) // the owner's message is no follow-up
+	f.message(t, "b", "anzi, dal 7 al 9", time.Now(), false)
+	f.waitReactions(t, "a:👀", "b:⏳")
+	time.Sleep(1200 * time.Millisecond) // the batch is due and queued behind the task
+	f.fmu.Lock()
+	f.reply = "Va bene"
+	f.fmu.Unlock()
+	taskGate <- struct{}{}
+	f.waitReactions(t, "a:👀", "b:⏳", "a:✅", "b:👀", "b:✅")
+}
+
+func TestAFallbackNeverShowsTheHourglass(t *testing.T) {
+	f := newTestTrigger(t, RoleFallback, "ok", "NO", false)
+	f.runGate = make(chan struct{})
+	now := time.Now()
+	f.message(t, "a", "Claudio uno", now, false)
+	<-f.runsStarted
+	f.message(t, "b", "Claudio due", now, false)
+	time.Sleep(100 * time.Millisecond)
+	for _, r := range f.reacted() {
+		if strings.HasSuffix(r, "⏳") || strings.HasPrefix(r, "b:") {
+			t.Fatalf("reactions = %v, want no sign on b from the fallback", f.reacted())
+		}
+	}
+	f.runGate <- struct{}{}
+}
+
+func TestTheHourglassIsAlwaysSentBeforeTheEyes(t *testing.T) {
+	f := newTestTrigger(t, RolePrimary, "ok", "NO", false)
+	f.runGate = make(chan struct{})
+	record := f.react
+	slow := make(chan struct{})
+	f.react = func(chat, id string, fromMe bool, emoji string) error {
+		if emoji == "⏳" {
+			<-slow
+		}
+		return record(chat, id, fromMe, emoji)
+	}
+	now := time.Now()
+	f.message(t, "a", "Claudio uno", now, false)
+	<-f.runsStarted
+	f.message(t, "b", "Claudio due", now, false)
+	f.runGate <- struct{}{} // the first run ends with the hourglass still on its way
+	time.Sleep(100 * time.Millisecond)
+	close(slow)
+	<-f.runsStarted
+	f.runGate <- struct{}{}
+	f.waitReactions(t, "a:👀", "a:✅", "b:⏳", "b:👀", "b:✅")
 }
